@@ -27,6 +27,12 @@ type Budget struct {
 	TurnTimeout time.Duration
 	// MaxOutputTokens caps a single model response.
 	MaxOutputTokens int
+	// MaxRepeats bounds consecutive identical tool calls — same tool, byte-
+	// identical arguments. When the model asks for the same call the
+	// MaxRepeats-th time in a row, the loop answers it with an error instead
+	// of executing, because a model in a loop does not need the same result
+	// a third time, it needs to be told it is looping. Zero means 3.
+	MaxRepeats int
 }
 
 // DefaultBudget is a conservative starting point for an interactive session.
@@ -56,6 +62,9 @@ func (b Budget) withDefaults() Budget {
 	}
 	if b.MaxOutputTokens <= 0 {
 		b.MaxOutputTokens = d.MaxOutputTokens
+	}
+	if b.MaxRepeats <= 0 {
+		b.MaxRepeats = 3
 	}
 	return b
 }
@@ -115,6 +124,7 @@ type Session struct {
 	// widen channel rather than touching grant, so there is exactly one writer.
 	grant   Grant
 	history []llm.Message
+	repeats repeatTracker
 }
 
 // NewSession starts a session goroutine. The caller must Close it.
@@ -249,6 +259,7 @@ func (s *Session) turn(text string) {
 	defer cancel()
 
 	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: text})
+	s.repeats = repeatTracker{}
 
 	totals := UsageTotals{}
 	cause := s.loop(ctx, &totals)
@@ -330,6 +341,25 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
 	}
 }
 
+// repeatTracker spots a doom loop: the same tool called with byte-identical
+// arguments again and again. Consecutive on purpose — alternating between two
+// calls is exploration, hammering one is a stuck model.
+type repeatTracker struct {
+	tool  string
+	args  string
+	count int
+}
+
+func (r *repeatTracker) observe(call llm.ToolCall) int {
+	args := string(call.Input)
+	if call.Name == r.tool && args == r.args {
+		r.count++
+	} else {
+		r.tool, r.args, r.count = call.Name, args, 1
+	}
+	return r.count
+}
+
 // runCalls executes a turn's tool calls one at a time.
 //
 // Sequential is deliberate. A scope is declared per tool, not per call, so the
@@ -347,6 +377,26 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		s.emit(Event{
 			Type: EventToolCall, Tool: call.Name, Input: call.Input, Iteration: iteration,
 		})
+
+		// The doom-loop check bypasses the kit deliberately: the call is not
+		// executed, so guards must not see it as one.
+		if s.repeats.observe(call) >= s.budget.MaxRepeats {
+			out := Problem(
+				"You have now asked for %s with identical arguments %d times in a row. "+
+					"The result will not change. Step back: re-read the earlier result, try "+
+					"different arguments or a different tool, or tell the user what you are "+
+					"stuck on.", call.Name, s.repeats.count).
+				As("blocked a repeated %s call", call.Name)
+			s.log.Warn("doom loop interrupted", "tool", call.Name, "repeats", s.repeats.count)
+			s.emit(Event{
+				Type: EventToolResult, Tool: call.Name, Summary: out.summary(),
+				IsError: true, Iteration: iteration,
+			})
+			results = append(results, llm.ToolResult{
+				CallID: call.ID, Content: out.Body, IsError: true,
+			})
+			continue
+		}
 
 		out := s.setup.Kit.Run(ctx, Call{
 			Tool: call.Name, Args: call.Input, Grant: s.grant,

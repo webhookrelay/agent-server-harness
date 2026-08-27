@@ -240,6 +240,46 @@ func (s *LoopSuite) TestProviderFailureEndsTheTurnHonestly() {
 	s.Equal(harness.StopCauseProviderFail, s.done(events).Reason)
 }
 
+// TestIdenticalRepeatsAreInterrupted: the same tool with byte-identical
+// arguments, over and over, is a stuck model. The loop must answer the
+// repeat with an error the model can act on instead of burning budget.
+func (s *LoopSuite) TestIdenticalRepeatsAreInterrupted() {
+	r := s.rig()
+	prov := Script(
+		ToolCall("r1", "probe_read", `{"q":"same"}`),
+		ToolCall("r2", "probe_read", `{"q":"same"}`),
+		ToolCall("r3", "probe_read", `{"q":"same"}`), // third identical: blocked
+		Text("I was going in circles; changing approach."),
+	)
+	events := s.run(prov, r, s.Budget)
+	s.Equal(harness.StopCauseComplete, s.done(events).Reason)
+	s.EqualValues(2, r.reads.Load(), "the third identical call should not have executed")
+
+	reqs := prov.Requests()
+	s.Require().Len(reqs, 4)
+	last := reqs[3].Messages[len(reqs[3].Messages)-1]
+	s.Require().Len(last.ToolResults, 1)
+	s.True(last.ToolResults[0].IsError, "the model was not told its repeat was blocked")
+	s.Contains(last.ToolResults[0].Content, "identical arguments",
+		"the block gives the model nothing to act on")
+}
+
+// TestAlternatingCallsAreNotFlaggedAsALoop: varying arguments is exploration,
+// not a doom loop; only consecutive identical calls count.
+func (s *LoopSuite) TestAlternatingCallsAreNotFlaggedAsALoop() {
+	r := s.rig()
+	prov := Script(
+		ToolCall("a1", "probe_read", `{"q":"one"}`),
+		ToolCall("a2", "probe_read", `{"q":"two"}`),
+		ToolCall("a3", "probe_read", `{"q":"one"}`),
+		ToolCall("a4", "probe_read", `{"q":"two"}`),
+		Text("done exploring"),
+	)
+	events := s.run(prov, r, s.Budget)
+	s.Equal(harness.StopCauseComplete, s.done(events).Reason)
+	s.EqualValues(4, r.reads.Load(), "distinct arguments were wrongly treated as a loop")
+}
+
 // TestRetryableFailureIsRetried: an error the provider marks transient gets
 // another attempt instead of ending the turn.
 func (s *LoopSuite) TestRetryableFailureIsRetried() {
