@@ -174,6 +174,9 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		Grant:    grant,
 		Prompt:   harness.BuildPrompt(cfg.Environment.Brief(grant)),
 		Logger:   cfg.Logger,
+		// Stable per trial, so a trial's own requests share cache affinity
+		// on providers that route by prompt_cache_key.
+		SessionID: fmt.Sprintf("eval-%s-t%d", sc.Name, trial),
 	}, budget)
 	if err != nil {
 		return fail("starting session: %v", err)

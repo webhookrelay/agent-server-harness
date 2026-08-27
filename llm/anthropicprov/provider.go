@@ -86,6 +86,13 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 	if err != nil {
 		return nil, err
 	}
+	// Two breakpoints: the system prompt (below) covers the fixed prefix, and
+	// the latest user message covers everything the conversation has
+	// accumulated — so when one turn fans out into many tool round trips,
+	// every round trip after the first reads the whole history from cache.
+	// The previous turn's breakpoint simply stops being marked; Anthropic
+	// tolerates that, matching opencode's cache policy.
+	markLatestForCache(messages)
 
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(p.model),
@@ -148,6 +155,26 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 		return out, llm.ErrNoContent
 	}
 	return out, nil
+}
+
+// markLatestForCache sets a cache breakpoint on the final content block of
+// the last user-authored message. Assistant messages replayed from Opaque are
+// left untouched — they are the provider's own bytes.
+func markLatestForCache(messages []anthropic.MessageParam) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != anthropic.MessageParamRoleUser || len(messages[i].Content) == 0 {
+			continue
+		}
+		block := &messages[i].Content[len(messages[i].Content)-1]
+		control := anthropic.NewCacheControlEphemeralParam()
+		switch {
+		case block.OfText != nil:
+			block.OfText.CacheControl = control
+		case block.OfToolResult != nil:
+			block.OfToolResult.CacheControl = control
+		}
+		return
+	}
 }
 
 func toAnthropicTools(tools []llm.ToolDef) []anthropic.ToolUnionParam {

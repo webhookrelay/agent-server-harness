@@ -49,7 +49,8 @@ func TestToolCallsAndResultsRoundTrip(t *testing.T) {
 	p := serve(t, 200, toolCallBody, &captured)
 
 	resp, err := p.Infer(context.Background(), llm.Request{
-		System: "be brief",
+		System:   "be brief",
+		CacheKey: "ses-42",
 		Messages: []llm.Message{
 			{Role: llm.RoleUser, Text: "list my buckets"},
 			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
@@ -80,6 +81,11 @@ func TestToolCallsAndResultsRoundTrip(t *testing.T) {
 
 	if captured["_auth"] != "Bearer sk-test" {
 		t.Fatalf("token not sent as a bearer: %v", captured["_auth"])
+	}
+	// The cache key must reach the wire: it is what routes a session's
+	// requests to the same cache shard on a load-balanced server.
+	if captured["prompt_cache_key"] != "ses-42" {
+		t.Fatalf("prompt_cache_key not sent: %v", captured["prompt_cache_key"])
 	}
 	msgs := captured["messages"].([]any)
 	roles := make([]string, 0, len(msgs))

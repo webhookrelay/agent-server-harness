@@ -112,6 +112,9 @@ type wireRequest struct {
 	Messages  []wireMessage `json:"messages"`
 	Tools     []wireTool    `json:"tools,omitempty"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
+	// PromptCacheKey routes requests sharing a prefix to the same cache shard
+	// (OpenAI; harmless where unsupported).
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 }
 
 type wireResponse struct {
@@ -143,10 +146,11 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 	}
 
 	wreq := wireRequest{
-		Model:     p.model,
-		Messages:  toWireMessages(req.System, req.Messages),
-		Tools:     toWireTools(req.Tools),
-		MaxTokens: maxTokens,
+		Model:          p.model,
+		Messages:       toWireMessages(req.System, req.Messages),
+		Tools:          toWireTools(req.Tools),
+		MaxTokens:      maxTokens,
+		PromptCacheKey: req.CacheKey,
 	}
 
 	body, err := json.Marshal(wreq)

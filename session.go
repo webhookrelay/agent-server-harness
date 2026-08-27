@@ -84,6 +84,12 @@ type Setup struct {
 	// Retries bounds provider retries on transient failures. Zero means 2.
 	Retries int
 
+	// SessionID names the conversation, for logs and for provider prompt-cache
+	// routing (llm.Request.CacheKey). Empty means one is generated, which is
+	// right for a fresh conversation; a session resumed from a store should
+	// keep its stored id so its cache affinity survives the restart.
+	SessionID string
+
 	// History seeds the conversation, for a session resumed from a store.
 	// Messages carry only the provider-neutral fields; provider-specific
 	// extras (Anthropic thinking blocks, say) are not restored, and every
@@ -142,6 +148,9 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 	}
 	if setup.Retries <= 0 {
 		setup.Retries = 2
+	}
+	if setup.SessionID == "" {
+		setup.SessionID = fmt.Sprintf("ses-%d", time.Now().UnixNano())
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -293,6 +302,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
 			Messages:  s.history,
 			Tools:     tools,
 			MaxTokens: s.budget.MaxOutputTokens,
+			CacheKey:  s.setup.SessionID,
 		})
 		if err != nil {
 			return s.classifyLoopError(ctx, err)
