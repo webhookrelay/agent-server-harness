@@ -24,6 +24,10 @@ const (
 	EventRefused EventType = "refused"
 	// EventUsage reports cumulative token spend for the turn.
 	EventUsage EventType = "usage"
+	// EventCompaction reports that older history was folded into a summary
+	// (carried in Text). The conversation continues; nothing was lost that
+	// the summary does not carry.
+	EventCompaction EventType = "compaction"
 	// EventRetry reports a transient provider failure being retried. The turn
 	// is still alive; a host showing "thinking…" wants to show "retrying…"
 	// instead of nothing.
@@ -71,6 +75,7 @@ type UsageTotals struct {
 	CacheWrite   int `json:"cache_write_tokens,omitempty"`
 	Iterations   int `json:"iterations"`
 	ToolCalls    int `json:"tool_calls"`
+	Compactions  int `json:"compactions,omitempty"`
 }
 
 // StopCause says why a turn ended. Anything other than StopCauseComplete means

@@ -84,6 +84,10 @@ type Setup struct {
 	// Retries bounds provider retries on transient failures. Zero means 2.
 	Retries int
 
+	// Compact enables context compaction. Nil disables it: the harness does
+	// not guess the model's window. See CompactPolicy.
+	Compact *CompactPolicy
+
 	// SessionID names the conversation, for logs and for provider prompt-cache
 	// routing (llm.Request.CacheKey). Empty means one is generated, which is
 	// right for a fresh conversation; a session resumed from a store should
@@ -131,6 +135,11 @@ type Session struct {
 	grant   Grant
 	history []llm.Message
 	repeats repeatTracker
+	// turnStart indexes the current turn's opening user message; compaction
+	// never reaches past it. lastUsage is the previous inference's usage —
+	// the freshest measure of how full the context is.
+	turnStart int
+	lastUsage llm.Usage
 }
 
 // NewSession starts a session goroutine. The caller must Close it.
@@ -267,6 +276,7 @@ func (s *Session) turn(text string) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.budget.TurnTimeout)
 	defer cancel()
 
+	s.turnStart = len(s.history)
 	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: text})
 	s.repeats = repeatTracker{}
 
@@ -296,6 +306,7 @@ const stepLimitNotice = "You have reached the final step for this turn; tools ar
 // exhausting the step budget.
 func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, bool) {
 	tools := toolDefs(s.setup.Kit.Available(s.grant))
+	recoveredOverflow := false
 
 	for iteration := 1; ; iteration++ {
 		if iteration > s.budget.MaxIterations {
@@ -307,6 +318,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			return StopCauseTokenBudget, false
 		}
 		totals.Iterations = iteration
+		s.maybeCompact(ctx, totals)
 
 		// The last budgeted step is the wrap-up: no tools, an explicit notice,
 		// and whatever the model says stands as its honest account of the turn.
@@ -326,6 +338,16 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			CacheKey:  s.setup.SessionID,
 		})
 		if err != nil {
+			// One overflow may be recovered by compaction; a second means the
+			// conversation cannot be made to fit, and retrying would only
+			// overflow a third time.
+			if llm.IsContextOverflow(err) && s.setup.Compact != nil && !recoveredOverflow {
+				recoveredOverflow = true
+				if cErr := s.compact(ctx, totals); cErr == nil {
+					continue
+				}
+				s.log.Warn("could not compact after overflow")
+			}
 			return s.classifyLoopError(ctx, err), false
 		}
 
@@ -333,6 +355,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		totals.OutputTokens += resp.Usage.OutputTokens
 		totals.CacheRead += resp.Usage.CacheRead
 		totals.CacheWrite += resp.Usage.CacheWrite
+		s.lastUsage = resp.Usage
 
 		s.history = append(s.history, resp.Message)
 

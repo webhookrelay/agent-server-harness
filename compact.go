@@ -1,0 +1,224 @@
+package harness
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
+)
+
+// CompactPolicy shrinks history as a conversation approaches the model's
+// context window, so a long session degrades into a summary instead of an
+// overflow error. Nil (the default) disables compaction: the harness never
+// assumes it knows the model's window.
+//
+// The recipe follows what opencode converged on: trigger with headroom to
+// spare, keep a recent tail verbatim, summarize the rest into an anchored
+// template that merges any earlier summary, and splice the result in as an
+// ordinary exchange. The current turn is never compacted mid-flight.
+type CompactPolicy struct {
+	// ContextTokens is the model's context window. Required.
+	ContextTokens int
+	// Reserve is headroom kept free below the window, so compaction happens
+	// before the wall, not at it. Zero means min(20000, a quarter of the
+	// window).
+	Reserve int
+	// KeepRecent is the token budget for the tail kept verbatim. Zero means
+	// a quarter of the usable window, clamped to [2000, 15000].
+	KeepRecent int
+}
+
+func (p *CompactPolicy) reserve() int {
+	if p.Reserve > 0 {
+		return p.Reserve
+	}
+	return min(20_000, p.ContextTokens/4)
+}
+
+func (p *CompactPolicy) keepRecent() int {
+	if p.KeepRecent > 0 {
+		return p.KeepRecent
+	}
+	usable := p.ContextTokens - p.reserve()
+	return max(2_000, min(15_000, usable/4))
+}
+
+// threshold is the context estimate at which compaction fires.
+func (p *CompactPolicy) threshold(maxOutput int) int {
+	return p.ContextTokens - p.reserve() - maxOutput
+}
+
+// contextEstimate reads the current context size out of the last usage
+// report. Providers disagree about whether cached tokens are inside the input
+// count (OpenAI style) or beside it (Anthropic style); when the cache traffic
+// fits inside the input count it is assumed to be a subset.
+func contextEstimate(u llm.Usage) int {
+	cached := u.CacheRead + u.CacheWrite
+	if cached <= u.InputTokens {
+		return u.InputTokens
+	}
+	return u.InputTokens + cached
+}
+
+// estimateTokens is the deliberately crude bytes/4 heuristic. Compaction
+// needs "roughly how big", not a tokenizer: the reserve absorbs the error.
+func estimateTokens(m llm.Message) int {
+	n := len(m.Text)
+	for _, c := range m.ToolCalls {
+		n += len(c.Name) + len(c.Input)
+	}
+	for _, r := range m.ToolResults {
+		n += len(r.Content)
+	}
+	return n/4 + 4
+}
+
+const compactionSystem = `You are summarizing your own working session so you can continue it
+with less context. Write for yourself, not for the user. Keep exact names,
+IDs, URLs and values — a vague summary loses the thread. Use these sections:
+
+## Objective
+What the user is trying to get done, in their terms.
+
+## Important Details
+Facts discovered that still matter: names, IDs, configuration, constraints,
+things that failed and why.
+
+## Work State
+Completed / Active / Blocked, as three short lists.
+
+## Next Move
+The single next concrete action.
+
+If the transcript already contains an earlier summary, merge it into this one
+rather than repeating it. Where the earlier summary and the newer conversation
+conflict, the conversation wins.`
+
+// compactionQuestion frames the summary as an ordinary exchange when it is
+// spliced back into history.
+const compactionQuestion = "Summarize the session so far, so we can continue with less context."
+
+// maybeCompact fires the policy when the projected next request would cross
+// the threshold. It is called between inferences, never mid-splice.
+func (s *Session) maybeCompact(ctx context.Context, totals *UsageTotals) {
+	policy := s.setup.Compact
+	if policy == nil || s.lastUsage == (llm.Usage{}) {
+		return
+	}
+	if contextEstimate(s.lastUsage) < policy.threshold(s.budget.MaxOutputTokens) {
+		return
+	}
+	if err := s.compact(ctx, totals); err != nil {
+		// Failing to compact is not fatal here: the next inference either
+		// fits after all or comes back as an overflow, which has its own path.
+		s.log.Warn("compaction failed", "err", err)
+	}
+}
+
+// compact summarizes everything before the retained tail and splices the
+// summary in as a question-and-answer pair. The current turn is always kept.
+func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
+	policy := s.setup.Compact
+	tailStart := s.tailStart(policy.keepRecent())
+	if tailStart == 0 {
+		return fmt.Errorf("harness: nothing before the current tail to compact")
+	}
+
+	s.log.Info("compacting", "messages", tailStart, "kept", len(s.history)-tailStart)
+	resp, err := s.infer(ctx, llm.Request{
+		System: compactionSystem,
+		Messages: []llm.Message{{
+			Role: llm.RoleUser,
+			Text: "Transcript to summarize:\n\n" + renderTranscript(s.history[:tailStart]),
+		}},
+		MaxTokens: 4096,
+		CacheKey:  s.setup.SessionID,
+	})
+	if err != nil {
+		return fmt.Errorf("harness: summarizing for compaction: %w", err)
+	}
+	summary := resp.Message.Text
+	if summary == "" {
+		return fmt.Errorf("harness: the compaction summary came back empty")
+	}
+	totals.InputTokens += resp.Usage.InputTokens
+	totals.OutputTokens += resp.Usage.OutputTokens
+	totals.CacheRead += resp.Usage.CacheRead
+	totals.CacheWrite += resp.Usage.CacheWrite
+	totals.Compactions++
+
+	tail := s.history[tailStart:]
+	spliced := make([]llm.Message, 0, len(tail)+2)
+	spliced = append(spliced,
+		llm.Message{Role: llm.RoleUser, Text: compactionQuestion},
+		llm.Message{Role: llm.RoleAssistant, Text: summary},
+	)
+	spliced = append(spliced, tail...)
+	s.history = spliced
+	s.turnStart = s.turnStart - tailStart + 2
+	// The context just shrank; the stale estimate must not re-trigger.
+	s.lastUsage = llm.Usage{}
+
+	s.emit(Event{
+		Type: EventCompaction, Text: summary,
+		Summary: fmt.Sprintf("compacted %d messages into a summary", tailStart),
+	})
+	return nil
+}
+
+// tailStart picks the earliest turn boundary whose tail fits the budget.
+// A boundary is a real user message — text, no tool results — because a tail
+// starting anywhere else would orphan tool results whose calls were
+// summarized away, and providers reject that. The current turn is the floor.
+func (s *Session) tailStart(keepRecent int) int {
+	best := s.turnStart
+	spent := 0
+	for i := len(s.history) - 1; i >= 0; i-- {
+		spent += estimateTokens(s.history[i])
+		if i > s.turnStart {
+			continue
+		}
+		m := s.history[i]
+		if m.Role != llm.RoleUser || m.Text == "" || len(m.ToolResults) > 0 {
+			continue
+		}
+		if spent > keepRecent && i != s.turnStart {
+			break
+		}
+		best = i
+	}
+	return best
+}
+
+// renderTranscript flattens history for the summarizer. Tool outputs are the
+// bulk of a long session and the least dense; they get clipped hardest.
+func renderTranscript(history []llm.Message) string {
+	var b strings.Builder
+	for _, m := range history {
+		switch m.Role {
+		case llm.RoleUser:
+			if m.Text != "" {
+				fmt.Fprintf(&b, "[User]: %s\n", clipTo(m.Text, 4000))
+			}
+			for _, r := range m.ToolResults {
+				fmt.Fprintf(&b, "[Tool result]: %s\n", clipTo(r.Content, 2000))
+			}
+		case llm.RoleAssistant:
+			if m.Text != "" {
+				fmt.Fprintf(&b, "[Assistant]: %s\n", clipTo(m.Text, 4000))
+			}
+			for _, c := range m.ToolCalls {
+				fmt.Fprintf(&b, "[Assistant tool call]: %s(%s)\n", c.Name, clipTo(string(c.Input), 500))
+			}
+		}
+	}
+	return b.String()
+}
+
+func clipTo(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…(clipped)"
+}
