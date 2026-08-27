@@ -201,8 +201,11 @@ keeps it out of the Go build, and out of `playbooks.Load`.
 
 Carried deliberately, listed in `PLAN.md` §11 with the phase that resolves them.
 
-- No context compaction; history grows within a turn and stops at the budget.
-- Non-streaming; the provider collects a full turn before the loop sees it.
+- Compaction exists (`CompactPolicy`) but is opt-in: the host must supply the
+  model's context window, and only proactive-plus-one-overflow recovery is
+  attempted.
+- Streaming is implemented in `openaiprov` only; `anthropicprov` still
+  collects a full turn before the loop sees it.
 - Scopes are argument-blind — a guard can inspect `Call.Args`, and none does.
 - `webhookrelay-go` methods take no context; `await` in `tools/relay/client.go`
   bridges it and leaks the request until the client timeout.

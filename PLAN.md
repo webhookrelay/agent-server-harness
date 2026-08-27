@@ -276,16 +276,38 @@ hand gets an accurate description of it for free.
 - [x] `tools/relay`, `tools/docs`, `tools/web`
 - [x] CLI: `ask`, `chat`, `serve`, `tools`, `playbooks`, `check`
 
-**Phase 2 — production fit**
-- [ ] Context compaction at the token ceiling
-- [ ] Streaming provider path wired through to `Event`
-- [ ] A second provider (OpenAI-compatible, for the Lightning endpoint the
-      website's lead-agent already uses)
-- [ ] Persist sessions so a conversation survives a process restart
+**Phase 2 — production fit (done, except the release chore)**
+- [x] Context compaction at the token ceiling (`CompactPolicy`: anchored
+      summary, retained tail, overflow recovered once — opencode's recipe)
+- [x] Streaming provider path wired through to `Event` (`llm.Streamer`,
+      `EventTextDelta`; implemented in `openaiprov` over SSE, `anthropicprov`
+      still whole-turn)
+- [x] A second provider (`llm/openaiprov`, OpenAI-compatible; used by the
+      eval suite against the lab qwen/glm endpoints)
+- [x] Persist sessions so a conversation survives a process restart
+      (`sessionstore/`: gorm-backed, `Setup.History` + `Setup.OnTurn`)
 - [ ] Cut a `webhookrelay-go` release and drop the `replace` directive
 
+**Phase 2.5 — loop quality (from the opencode architecture review)**
+- [x] Doom-loop interruption (`Budget.MaxRepeats`)
+- [x] Prompt-cache routing (`Request.CacheKey` → `prompt_cache_key`; moving
+      Anthropic breakpoint on the latest user message)
+- [x] Approval denial with feedback (`AskFirst`, `Refusal`)
+- [x] Tool-less wrap-up on the final budgeted step
+- [x] Retry events + `Retry-After`; typed context overflow, never retried
+- [x] Kit-wide `LimitOutput` guard with spill callback
+- [x] QA path: `evalkit` engine + `evals` environment + `harnesstest`
+      conformance suites + `observe` metrics/logging + `agenteval` CLI
+
 **Phase 3 — depth**
-- [ ] Argument-level classification in a guard, using `Call.Args`
+- [ ] Argument-level classification in a guard, using `Call.Args` — the
+      opencode-style `(permission, pattern)` ruleset, as a guard over the
+      typed Grant, not a replacement for it
+- [ ] Mid-turn message queueing (steer/queue promoted at iteration
+      boundaries, as in opencode's v2 runner)
+- [ ] Subagents as child sessions: a task tool spawning a session whose
+      grant is its own minus the parent's denials, spawn permission-gated
+- [ ] Streaming in `anthropicprov`
 - [ ] Domain-scoped sub-loops, so the top-level tool list stays small as the
       surface grows
 - [ ] Response caching on the docs reader
