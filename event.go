@@ -13,6 +13,12 @@ type EventType string
 const (
 	// EventText is assistant prose for the user.
 	EventText EventType = "text"
+	// EventTextDelta is a streamed fragment of the assistant prose currently
+	// being generated. The complete text still arrives as one EventText when
+	// the model turn finishes, so a host may ignore deltas entirely. A host
+	// that renders them discards accumulated fragments on EventRetry — a
+	// retried call starts its text over.
+	EventTextDelta EventType = "text_delta"
 	// EventToolCall announces a tool the agent is about to run.
 	EventToolCall EventType = "tool_call"
 	// EventToolResult reports how that call went.

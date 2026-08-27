@@ -111,6 +111,19 @@ type Provider interface {
 	Infer(ctx context.Context, req Request) (*Response, error)
 }
 
+// Streamer is an optional Provider capability: deliver text as it generates,
+// then return the same complete Response Infer would have. The loop's
+// behaviour does not change — tool calls still run only from the finished
+// turn — streaming exists so a person watching sees words, not a spinner.
+//
+// onDelta is called from the request goroutine, in order, with raw text
+// fragments. If the call fails and is retried, fragments already delivered
+// are void; consumers reset partial text when they see a retry.
+type Streamer interface {
+	Provider
+	InferStream(ctx context.Context, req Request, onDelta func(text string)) (*Response, error)
+}
+
 // RetryableError marks a failure worth retrying with backoff (provider 5xx,
 // rate limit, transient network). Anything not marked is terminal. After,
 // when set, is the server's own requested delay (a Retry-After header) — the

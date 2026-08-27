@@ -115,7 +115,13 @@ type wireRequest struct {
 	MaxTokens int           `json:"max_tokens,omitempty"`
 	// PromptCacheKey routes requests sharing a prefix to the same cache shard
 	// (OpenAI; harmless where unsupported).
-	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	PromptCacheKey string             `json:"prompt_cache_key,omitempty"`
+	Stream         bool               `json:"stream,omitempty"`
+	StreamOptions  *wireStreamOptions `json:"stream_options,omitempty"`
+}
+
+type wireStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type wireResponse struct {

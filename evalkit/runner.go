@@ -192,10 +192,15 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		var turnText []string
 	turn:
 		for ev := range session.Events() {
+			recordTurn(ev)
+			// Deltas are presentation; the complete EventText is the record.
+			// Keeping them would triple every transcript for no extra facts.
+			if ev.Type == harness.EventTextDelta {
+				continue
+			}
 			if cfg.OnEvent != nil {
 				cfg.OnEvent(sc.Name, trial, ev)
 			}
-			recordTurn(ev)
 			facts.events = append(facts.events, ev)
 			tr.Transcript = append(tr.Transcript, transcriptEntry(ev))
 			switch ev.Type {

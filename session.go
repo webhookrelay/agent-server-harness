@@ -330,12 +330,14 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			callTools = nil
 		}
 
-		resp, err := s.infer(ctx, llm.Request{
+		resp, err := s.inferWith(ctx, llm.Request{
 			System:    s.setup.Prompt,
 			Messages:  s.history,
 			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
 			CacheKey:  s.setup.SessionID,
+		}, func(delta string) {
+			s.emit(Event{Type: EventTextDelta, Text: delta, Iteration: iteration})
 		})
 		if err != nil {
 			// One overflow may be recovered by compaction; a second means the
@@ -495,11 +497,19 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 // turn should fail visibly rather than hang in silence.
 const maxRetryDelay = 30 * time.Second
 
-// infer calls the provider, retrying failures the provider marked transient.
-// A server-requested Retry-After beats the exponential guess, and every retry
-// is an event: a host showing a spinner needs to know the turn is waiting on
-// the provider, not stuck.
+// infer calls the provider without streaming — the compaction summarizer's
+// path, and any other internal call whose text nobody watches live.
 func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	return s.inferWith(ctx, req, nil)
+}
+
+// inferWith calls the provider, retrying failures the provider marked
+// transient. A server-requested Retry-After beats the exponential guess, and
+// every retry is an event: a host showing a spinner needs to know the turn is
+// waiting on the provider, not stuck. When the provider can stream and a
+// delta consumer is given, text arrives as it generates.
+func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(string)) (*llm.Response, error) {
+	streamer, canStream := s.setup.Provider.(llm.Streamer)
 	var lastErr error
 	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
 		if attempt > 0 {
@@ -515,7 +525,13 @@ func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, er
 				return nil, ctx.Err()
 			}
 		}
-		resp, err := s.setup.Provider.Infer(ctx, req)
+		var resp *llm.Response
+		var err error
+		if canStream && onDelta != nil {
+			resp, err = streamer.InferStream(ctx, req, onDelta)
+		} else {
+			resp, err = s.setup.Provider.Infer(ctx, req)
+		}
 		if err == nil {
 			return resp, nil
 		}

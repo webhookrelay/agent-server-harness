@@ -454,3 +454,46 @@ func TestOnTurnReceivesTheFullHistory(t *testing.T) {
 		t.Fatalf("the final assistant message is missing: %+v", gotHistory[3])
 	}
 }
+
+// streamingProvider fakes an llm.Streamer: deltas first, then the response.
+type streamingProvider struct{ fakeProvider }
+
+func (p *streamingProvider) InferStream(ctx context.Context, req llm.Request, onDelta func(string)) (*llm.Response, error) {
+	resp, err := p.Infer(ctx, req)
+	if err == nil && resp.Message.Text != "" {
+		mid := len(resp.Message.Text) / 2
+		onDelta(resp.Message.Text[:mid])
+		onDelta(resp.Message.Text[mid:])
+	}
+	return resp, err
+}
+
+// Streaming is presentation, not behaviour: deltas concatenate to the final
+// text, and the complete EventText still arrives so non-streaming hosts see
+// nothing different.
+func TestStreamingDeltasPrecedeTheFullText(t *testing.T) {
+	prov := &streamingProvider{fakeProvider{turns: []*llm.Response{textTurn("streamed hello")}}}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, DefaultBudget(), "hi")
+
+	var deltas []string
+	var sawFull bool
+	for _, ev := range events {
+		switch ev.Type {
+		case EventTextDelta:
+			if sawFull {
+				t.Fatal("a delta arrived after the full text")
+			}
+			deltas = append(deltas, ev.Text)
+		case EventText:
+			sawFull = true
+		}
+	}
+	if got := strings.Join(deltas, ""); got != "streamed hello" {
+		t.Fatalf("deltas do not concatenate to the text: %q", got)
+	}
+	if !sawFull {
+		t.Fatal("the complete EventText was dropped; non-streaming hosts would go blind")
+	}
+}
