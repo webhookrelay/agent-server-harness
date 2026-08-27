@@ -187,3 +187,43 @@ func TestDescribeDoesNotClobberTotals(t *testing.T) {
 	require.Equal(t, 100, sessions[0].InputTokens, "Describe wiped the accumulated totals")
 	require.Equal(t, "openai-compat/qwen", sessions[0].Provider)
 }
+
+// A history that ends on unanswered tool calls — written by other tooling or
+// snapshotted mid-crash — must load with every call answered, because a
+// provider rejects a dangling tool call outright.
+func TestDanglingToolCallsAreRepairedOnLoad(t *testing.T) {
+	store := newStore(t)
+	ctx := t.Context()
+
+	dangling := []llm.Message{
+		{Role: llm.RoleUser, Text: "do two things"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "a", Name: "one", Input: json.RawMessage(`{}`)},
+			{ID: "b", Name: "two", Input: json.RawMessage(`{}`)},
+		}},
+		// Only call "a" ever got a result.
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{CallID: "a", Content: "done"}}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "c", Name: "three", Input: json.RawMessage(`{}`)},
+		}},
+		// Call "c" has no result at all: the session died here.
+	}
+	require.NoError(t, store.SaveTurn(ctx, "crashed", dangling, harness.StopCauseProviderFail, harness.UsageTotals{}))
+
+	got, found, err := store.History(ctx, "crashed")
+	require.NoError(t, err)
+	require.True(t, found)
+
+	results := map[string]bool{}
+	for _, m := range got {
+		for _, r := range m.ToolResults {
+			results[r.CallID] = true
+		}
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		require.True(t, results[id], "call %q is still dangling; a provider would reject this history", id)
+	}
+	// An intact history loads unchanged: repair must not touch what is whole.
+	require.Equal(t, "do two things", got[0].Text)
+	require.Len(t, got, 5, "repair should add exactly one message for the tailless call")
+}

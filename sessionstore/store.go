@@ -209,7 +209,57 @@ func (s *Store) History(ctx context.Context, id string) ([]llm.Message, bool, er
 		}
 		out = append(out, m)
 	}
-	return out, true, nil
+	return repairHistory(out), true, nil
+}
+
+// repairHistory answers any tool call that never got a result. The harness's
+// own OnTurn hook only persists complete turns, but a history written by
+// other tooling — or a store snapshot taken mid-crash — can end on an
+// assistant message with dangling calls, and providers reject a tool call
+// with no result. Each dangling call gets an explicit interrupted-error
+// result, which is also the honest description of what happened.
+func repairHistory(in []llm.Message) []llm.Message {
+	out := make([]llm.Message, 0, len(in)+1)
+	for i := 0; i < len(in); i++ {
+		m := in[i]
+		out = append(out, m)
+		if m.Role != llm.RoleAssistant || len(m.ToolCalls) == 0 {
+			continue
+		}
+
+		var next *llm.Message
+		if i+1 < len(in) && in[i+1].Role == llm.RoleUser && len(in[i+1].ToolResults) > 0 {
+			copied := in[i+1]
+			next = &copied
+			i++
+		}
+		answered := map[string]bool{}
+		if next != nil {
+			for _, r := range next.ToolResults {
+				answered[r.CallID] = true
+			}
+		}
+		var repairs []llm.ToolResult
+		for _, c := range m.ToolCalls {
+			if !answered[c.ID] {
+				repairs = append(repairs, llm.ToolResult{
+					CallID:  c.ID,
+					Content: "This call was interrupted before it produced a result.",
+					IsError: true,
+				})
+			}
+		}
+		switch {
+		case next == nil && len(repairs) > 0:
+			out = append(out, llm.Message{Role: llm.RoleUser, ToolResults: repairs})
+		case next != nil:
+			if len(repairs) > 0 {
+				next.ToolResults = append(append([]llm.ToolResult{}, next.ToolResults...), repairs...)
+			}
+			out = append(out, *next)
+		}
+	}
+	return out
 }
 
 // Describe attaches identity to a session row — who it runs as, on what.
