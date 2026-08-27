@@ -330,4 +330,22 @@ func (s *LoopSuite) TestRetryableFailureIsRetried() {
 	events := s.run(prov, r, s.Budget)
 	s.Equal(harness.StopCauseComplete, s.done(events).Reason)
 	s.Equal(2, prov.Calls(), "the transient failure was not retried")
+
+	var retried bool
+	for _, ev := range events {
+		if ev.Type == harness.EventRetry && ev.Attempt == 1 && ev.Text != "" {
+			retried = true
+		}
+	}
+	s.True(retried, "the retry was invisible; a host's spinner has nothing to say")
+}
+
+// TestContextOverflowStopsHonestly: an overflowing conversation must say so —
+// not retry (same bytes, same overflow), not claim completion.
+func (s *LoopSuite) TestContextOverflowStopsHonestly() {
+	r := s.rig()
+	prov := Script(Fail(llm.ContextOverflow(errors.New("prompt is too long: 250000 tokens"))))
+	events := s.run(prov, r, s.Budget)
+	s.Equal(harness.StopCauseOverflow, s.done(events).Reason)
+	s.Equal(1, prov.Calls(), "an overflow was retried; it can only overflow again")
 }

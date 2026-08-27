@@ -468,13 +468,24 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 	return results, false
 }
 
+// maxRetryDelay caps a server-requested Retry-After; anything longer and the
+// turn should fail visibly rather than hang in silence.
+const maxRetryDelay = 30 * time.Second
+
 // infer calls the provider, retrying failures the provider marked transient.
+// A server-requested Retry-After beats the exponential guess, and every retry
+// is an event: a host showing a spinner needs to know the turn is waiting on
+// the provider, not stuck.
 func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
 		if attempt > 0 {
 			delay := time.Duration(1<<(attempt-1)) * time.Second
+			if after, ok := llm.RetryDelay(lastErr); ok {
+				delay = min(after, maxRetryDelay)
+			}
 			s.log.Warn("retrying inference", "attempt", attempt, "delay", delay, "err", lastErr)
+			s.emit(Event{Type: EventRetry, Attempt: attempt, Text: lastErr.Error()})
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
@@ -502,6 +513,9 @@ func (s *Session) classifyLoopError(ctx context.Context, err error) StopCause {
 			return StopCauseDeadline
 		}
 		return StopCauseProviderFail
+	case llm.IsContextOverflow(err):
+		s.log.Warn("context overflow", "err", err)
+		return StopCauseOverflow
 	default:
 		s.log.Error("inference failed", "err", err)
 		s.emit(Event{Type: EventError, Text: "the model backend failed: " + err.Error()})

@@ -275,6 +275,11 @@ func classifyError(err error) error {
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {
 		switch {
+		// "prompt is too long" arrives as a 400; retrying replays the same
+		// too-large request, so it gets its own type instead.
+		case apiErr.StatusCode == 400 && strings.Contains(strings.ToLower(apiErr.Error()), "prompt is too long"),
+			apiErr.StatusCode == 413:
+			return llm.ContextOverflow(err)
 		case apiErr.StatusCode == 408, apiErr.StatusCode == 409, apiErr.StatusCode == 429:
 			return llm.Retryable(err)
 		case apiErr.StatusCode >= 500:

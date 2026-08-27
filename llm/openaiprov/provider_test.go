@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/webhookrelay/agent-server-harness/llm"
 )
@@ -124,6 +125,58 @@ func TestServerErrorsAreClassified(t *testing.T) {
 	})
 	if err == nil || llm.IsRetryable(err) {
 		t.Fatalf("a 400 must be terminal, got %v", err)
+	}
+}
+
+func TestRetryAfterHeaderIsHonored(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(`{"error":{"message":"slow down"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	p := New(Config{BaseURL: srv.URL, Model: "glm-test"})
+
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if !llm.IsRetryable(err) {
+		t.Fatalf("429 not retryable: %v", err)
+	}
+	if delay, ok := llm.RetryDelay(err); !ok || delay != 7*time.Second {
+		t.Fatalf("the server's Retry-After was ignored: %v %v", delay, ok)
+	}
+}
+
+// Overflow must be terminal AND typed: retrying replays the same too-large
+// request, and the caller needs to know compaction is the fix.
+func TestContextOverflowIsTypedAndNotRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, `{"error":{"message":"This model's maximum context length is 32768 tokens...","code":"context_length_exceeded"}}`},
+		{413, `{"error":{"message":"request too large"}}`},
+	} {
+		p := serve(t, tc.status, tc.body, nil)
+		_, err := p.Infer(context.Background(), llm.Request{
+			Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+		})
+		if !llm.IsContextOverflow(err) {
+			t.Fatalf("HTTP %d %q not classified as overflow: %v", tc.status, tc.body, err)
+		}
+		if llm.IsRetryable(err) {
+			t.Fatalf("an overflow was marked retryable; it would replay forever")
+		}
+	}
+
+	// An ordinary 400 stays a plain terminal error.
+	p := serve(t, 400, `{"error":{"message":"bad tool schema"}}`, nil)
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if llm.IsContextOverflow(err) {
+		t.Fatalf("a plain 400 was misread as overflow: %v", err)
 	}
 }
 

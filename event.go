@@ -24,6 +24,10 @@ const (
 	EventRefused EventType = "refused"
 	// EventUsage reports cumulative token spend for the turn.
 	EventUsage EventType = "usage"
+	// EventRetry reports a transient provider failure being retried. The turn
+	// is still alive; a host showing "thinking…" wants to show "retrying…"
+	// instead of nothing.
+	EventRetry EventType = "retry"
 	// EventError is a failure that ended the turn.
 	EventError EventType = "error"
 	// EventDone marks the end of a turn; the session stays open for the next.
@@ -51,6 +55,8 @@ type Event struct {
 
 	// Iteration is the loop pass that produced this event, from 1.
 	Iteration int `json:"iteration,omitempty"`
+	// Attempt is the retry attempt for EventRetry, from 1.
+	Attempt int `json:"attempt,omitempty"`
 	// Usage is populated on EventUsage and EventDone.
 	Usage *UsageTotals `json:"usage,omitempty"`
 	// Reason explains an EventDone that was not a clean finish.
@@ -80,6 +86,7 @@ const (
 	StopCauseCanceled     StopCause = "canceled"
 	StopCauseRefusal      StopCause = "refusal"
 	StopCauseProviderFail StopCause = "provider_failure"
+	StopCauseOverflow     StopCause = "context_overflow"
 )
 
 func (s StopCause) explain() string {
@@ -96,6 +103,8 @@ func (s StopCause) explain() string {
 		return "I was unable to answer this request."
 	case StopCauseProviderFail:
 		return "The model backend failed and I could not continue."
+	case StopCauseOverflow:
+		return "This conversation has grown past what I can hold at once. Start a new conversation, or repeat the request with less context."
 	default:
 		return ""
 	}

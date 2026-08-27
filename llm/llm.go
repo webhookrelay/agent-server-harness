@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Role is the author of a message.
@@ -111,8 +112,13 @@ type Provider interface {
 }
 
 // RetryableError marks a failure worth retrying with backoff (provider 5xx,
-// rate limit, transient network). Anything not marked is terminal.
-type RetryableError struct{ Err error }
+// rate limit, transient network). Anything not marked is terminal. After,
+// when set, is the server's own requested delay (a Retry-After header) — the
+// one backoff hint better than any guess.
+type RetryableError struct {
+	Err   error
+	After time.Duration
+}
 
 func (e *RetryableError) Error() string { return e.Err.Error() }
 func (e *RetryableError) Unwrap() error { return e.Err }
@@ -120,12 +126,44 @@ func (e *RetryableError) Unwrap() error { return e.Err }
 // Retryable wraps err as retryable.
 func Retryable(err error) error { return &RetryableError{Err: err} }
 
+// RetryableAfter wraps err as retryable with a server-requested delay.
+func RetryableAfter(err error, after time.Duration) error {
+	return &RetryableError{Err: err, After: after}
+}
+
 // IsRetryable reports whether err was marked retryable.
 func IsRetryable(err error) bool {
 	var r *RetryableError
 	return errors.As(err, &r)
 }
 
+// RetryDelay reports the server-requested delay on a retryable error, if any.
+func RetryDelay(err error) (time.Duration, bool) {
+	var r *RetryableError
+	if errors.As(err, &r) && r.After > 0 {
+		return r.After, true
+	}
+	return 0, false
+}
+
 // ErrNoContent is returned when a provider yields a turn with neither text nor
 // tool calls, which would otherwise spin the loop.
 var ErrNoContent = fmt.Errorf("llm: model returned an empty turn")
+
+// ContextOverflowError means the conversation no longer fits the model's
+// window. It is its own type because it demands its own response: never a
+// retry (the same bytes will overflow the same way), always compaction or an
+// honest stop.
+type ContextOverflowError struct{ Err error }
+
+func (e *ContextOverflowError) Error() string { return e.Err.Error() }
+func (e *ContextOverflowError) Unwrap() error { return e.Err }
+
+// ContextOverflow wraps err as a context overflow.
+func ContextOverflow(err error) error { return &ContextOverflowError{Err: err} }
+
+// IsContextOverflow reports whether err is a context overflow.
+func IsContextOverflow(err error) bool {
+	var c *ContextOverflowError
+	return errors.As(err, &c)
+}

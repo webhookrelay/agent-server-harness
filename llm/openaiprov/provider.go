@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,8 +187,16 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("openaiprov: HTTP %d: %s", resp.StatusCode, clip(raw, 500))
 		switch {
+		// Overflow is checked before the retryable classes: some servers
+		// return it as a 400, some as a 413, and retrying it just replays
+		// the same too-large request.
+		case isOverflow(resp.StatusCode, raw):
+			return nil, llm.ContextOverflow(err)
 		case resp.StatusCode == 408, resp.StatusCode == 409, resp.StatusCode == 429,
 			resp.StatusCode >= 500:
+			if after, ok := retryAfter(resp.Header.Get("Retry-After")); ok {
+				return nil, llm.RetryableAfter(err, after)
+			}
 			return nil, llm.Retryable(err)
 		default:
 			return nil, err
@@ -308,6 +317,48 @@ func fromFinishReason(reason string, hasToolCalls bool) llm.StopReason {
 	default:
 		return llm.StopOther
 	}
+}
+
+// overflowMarkers are the phrasings OpenAI-compatible servers use for a
+// request that no longer fits the model's window.
+var overflowMarkers = []string{
+	"context_length_exceeded",
+	"maximum context length",
+	"context length",
+	"context window",
+	"input is too long",
+}
+
+func isOverflow(status int, body []byte) bool {
+	if status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	for _, marker := range overflowMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryAfter parses a Retry-After header: delta seconds or an HTTP date.
+func retryAfter(header string) (time.Duration, bool) {
+	if header == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		if d := time.Until(at); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 func clip(b []byte, n int) string {
