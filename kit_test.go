@@ -288,3 +288,38 @@ func TestParamSpecRendersJSONSchema(t *testing.T) {
 		t.Errorf("driver enum = %v", schema.Properties["driver"].Enum)
 	}
 }
+
+// The kit-wide output cap is the backstop for the one tool nobody clipped.
+// Refusal text must pass untouched — it is the instruction, not data.
+func TestLimitOutputClipsResultsButNeverRefusals(t *testing.T) {
+	big := Tool{
+		Name: "dumper", Purpose: "Dump a lot.", Params: NoParams(),
+		Needs: Need(DomainDocs, See),
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			return Say(strings.Repeat("x", 5000)), nil
+		},
+	}
+	var spilled int
+	k := mustKit(t, big).Guarded(LimitOutput(100, func(_ context.Context, _ Call, full string) string {
+		spilled = len(full)
+		return "Full output stashed."
+	}))
+
+	out := k.Run(context.Background(), Call{Tool: "dumper", Grant: Advisor})
+	if len(out.Body) > 400 {
+		t.Fatalf("output not clipped: %d bytes", len(out.Body))
+	}
+	if !strings.Contains(out.Body, "Output clipped") || !strings.Contains(out.Body, "stashed") {
+		t.Fatalf("the model is not told what happened: %q", out.Body)
+	}
+	if spilled != 5000 {
+		t.Fatalf("spill did not receive the full output: %d", spilled)
+	}
+
+	// A refusal is longer than 10 bytes, and must survive a 10-byte cap whole.
+	tight := mustKit(t, big).Guarded(LimitOutput(10, nil))
+	refused := tight.Run(context.Background(), Call{Tool: "dumper", Grant: NewGrant("none")})
+	if !refused.Refused || strings.Contains(refused.Body, "Output clipped") {
+		t.Fatalf("a refusal was clipped: %q", refused.Body)
+	}
+}

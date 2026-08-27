@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Call is one tool invocation on its way through the kit.
@@ -198,6 +199,42 @@ func LimitDuration(d time.Duration) Guard {
 			ctx, cancel := context.WithTimeout(ctx, d)
 			defer cancel()
 			return next(ctx, call)
+		}
+	}
+}
+
+// LimitOutput caps what any single tool result feeds the model. Individual
+// tools should clip their own output thoughtfully; this guard is the backstop
+// that makes the ceiling kit-wide, because the one tool nobody clipped is the
+// one that dumps 2 MB into the context window.
+//
+// spill, when set, receives the full body and returns an extra line for the
+// model — typically after stashing the full output somewhere the agent can
+// read incrementally ("full output saved to notes at logs/output-3.txt").
+// Refusals pass through untouched: their text is the instruction.
+func LimitOutput(maxBytes int, spill func(ctx context.Context, call Call, full string) string) Guard {
+	return func(next Runner) Runner {
+		return func(ctx context.Context, call Call) Output {
+			out := next(ctx, call)
+			if out.Refused || maxBytes <= 0 || len(out.Body) <= maxBytes {
+				return out
+			}
+			full := out.Body
+			clipped := full[:maxBytes]
+			// Back off to a rune boundary so the model never sees a mangled
+			// final character.
+			for len(clipped) > 0 && !utf8.ValidString(clipped) {
+				clipped = clipped[:len(clipped)-1]
+			}
+			note := fmt.Sprintf("[Output clipped: showing %d of %d bytes. Ask for a "+
+				"narrower slice instead of the whole thing.", len(clipped), len(full))
+			if spill != nil {
+				if hint := spill(ctx, call, full); hint != "" {
+					note += " " + hint
+				}
+			}
+			out.Body = clipped + "\n\n" + note + "]"
+			return out
 		}
 	}
 }
