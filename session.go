@@ -271,9 +271,11 @@ func (s *Session) turn(text string) {
 	s.repeats = repeatTracker{}
 
 	totals := UsageTotals{}
-	cause := s.loop(ctx, &totals)
+	cause, wrapped := s.loop(ctx, &totals)
 
-	if msg := cause.explain(); msg != "" {
+	// When the model already delivered its own wrap-up on the final step,
+	// the canned explanation would just contradict it.
+	if msg := cause.explain(); msg != "" && !wrapped {
 		s.emit(Event{Type: EventText, Text: msg})
 	}
 	if s.setup.OnTurn != nil {
@@ -282,30 +284,49 @@ func (s *Session) turn(text string) {
 	s.emit(Event{Type: EventDone, Reason: cause, Usage: &totals})
 }
 
+// stepLimitNotice is what the model reads on its final budgeted step. Tools
+// are withheld on that step, so the turn ends with the model's own honest
+// summary instead of a mid-plan cliff.
+const stepLimitNotice = "You have reached the final step for this turn; tools are no " +
+	"longer available. Summarize what you accomplished, what remains unfinished, and " +
+	"what the user should do next. Be honest about incomplete work."
+
 // loop is the inner agent loop: infer, dispatch tools, append results, repeat.
-func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
+// The second return reports whether the model delivered its own wrap-up after
+// exhausting the step budget.
+func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, bool) {
 	tools := toolDefs(s.setup.Kit.Available(s.grant))
 
 	for iteration := 1; ; iteration++ {
 		if iteration > s.budget.MaxIterations {
 			s.log.Warn("iteration budget exhausted", "max", s.budget.MaxIterations)
-			return StopCauseMaxIter
+			return StopCauseMaxIter, false
 		}
 		if totals.InputTokens+totals.OutputTokens >= s.budget.MaxTokens {
 			s.log.Warn("token budget exhausted", "max", s.budget.MaxTokens, "spent", totals.InputTokens+totals.OutputTokens)
-			return StopCauseTokenBudget
+			return StopCauseTokenBudget, false
 		}
 		totals.Iterations = iteration
+
+		// The last budgeted step is the wrap-up: no tools, an explicit notice,
+		// and whatever the model says stands as its honest account of the turn.
+		finale := iteration == s.budget.MaxIterations && iteration > 1
+		callTools := tools
+		if finale {
+			s.log.Info("final step; asking the model to wrap up")
+			s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: stepLimitNotice})
+			callTools = nil
+		}
 
 		resp, err := s.infer(ctx, llm.Request{
 			System:    s.setup.Prompt,
 			Messages:  s.history,
-			Tools:     tools,
+			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
 			CacheKey:  s.setup.SessionID,
 		})
 		if err != nil {
-			return s.classifyLoopError(ctx, err)
+			return s.classifyLoopError(ctx, err), false
 		}
 
 		totals.InputTokens += resp.Usage.InputTokens
@@ -323,7 +344,18 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
 			if resp.Refusal != "" {
 				s.emit(Event{Type: EventError, Text: resp.Refusal, Iteration: iteration})
 			}
-			return StopCauseRefusal
+			return StopCauseRefusal, false
+		}
+
+		// The wrap-up ends the turn whatever the model produced. A tool call
+		// here (some models emit one even with no tools advertised) is never
+		// executed, but must be answered so a resumed history replays cleanly.
+		if finale {
+			if len(resp.Message.ToolCalls) > 0 {
+				s.history = append(s.history, unrunResults(resp.Message.ToolCalls,
+					"This call was not run: the turn's step limit was reached."))
+			}
+			return StopCauseMaxIter, resp.Message.Text != ""
 		}
 
 		// A turn cut off at max_tokens may carry a truncated tool call: the
@@ -337,12 +369,12 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
 		}
 
 		if len(resp.Message.ToolCalls) == 0 {
-			return StopCauseComplete
+			return StopCauseComplete, false
 		}
 
 		results, canceled := s.runCalls(ctx, resp.Message.ToolCalls, iteration, totals)
 		if canceled {
-			return StopCauseCanceled
+			return StopCauseCanceled, false
 		}
 		// All results for one assistant turn go back in a single user message.
 		s.history = append(s.history, llm.Message{Role: llm.RoleUser, ToolResults: results})
@@ -488,14 +520,18 @@ func (s *Session) emit(ev Event) {
 }
 
 func truncatedResults(calls []llm.ToolCall) llm.Message {
+	return unrunResults(calls,
+		"This call was not run: your turn was cut off at the output limit, "+
+			"so the arguments may be incomplete. Re-issue it with a shorter turn.")
+}
+
+// unrunResults answers calls that were never executed, so the assistant turn
+// that made them still gets a result per call — a replayed history with a
+// dangling tool call is a provider error waiting to happen.
+func unrunResults(calls []llm.ToolCall, reason string) llm.Message {
 	results := make([]llm.ToolResult, 0, len(calls))
 	for _, c := range calls {
-		results = append(results, llm.ToolResult{
-			CallID: c.ID,
-			Content: "This call was not run: your turn was cut off at the output limit, " +
-				"so the arguments may be incomplete. Re-issue it with a shorter turn.",
-			IsError: true,
-		})
+		results = append(results, llm.ToolResult{CallID: c.ID, Content: reason, IsError: true})
 	}
 	return llm.Message{Role: llm.RoleUser, ToolResults: results}
 }

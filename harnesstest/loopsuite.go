@@ -231,6 +231,45 @@ func (s *LoopSuite) TestIterationBudgetStopsHonestly() {
 	s.True(told, "the budget stop was silent; the user would assume success")
 }
 
+// TestFinalStepIsAToolLessWrapUp: on the last budgeted step the model gets a
+// wrap-up notice and no tools, so the turn ends with its own honest summary —
+// and the loop must not then paste a canned "ran out of steps" line over it.
+func (s *LoopSuite) TestFinalStepIsAToolLessWrapUp() {
+	r := s.rig()
+	prov := Script(
+		ToolCall("w1", "probe_read", `{}`),
+		Text("I finished the first read; the remaining checks are not done."),
+	)
+	budget := s.Budget
+	budget.MaxIterations = 2
+	events := s.run(prov, r, budget)
+
+	done := s.done(events)
+	s.Equal(harness.StopCauseMaxIter, done.Reason,
+		"a budget-limited turn must never report itself complete")
+
+	reqs := prov.Requests()
+	s.Require().Len(reqs, 2)
+	s.Empty(reqs[1].Tools, "tools were still advertised on the wrap-up step")
+	last := reqs[1].Messages[len(reqs[1].Messages)-1]
+	s.Contains(last.Text, "final step", "the model was not told to wrap up")
+
+	var sawWrapUp, sawCanned bool
+	for _, ev := range events {
+		if ev.Type != harness.EventText {
+			continue
+		}
+		if ev.Text == "I finished the first read; the remaining checks are not done." {
+			sawWrapUp = true
+		}
+		if ev.Iteration == 0 && ev.Text != "" {
+			sawCanned = true
+		}
+	}
+	s.True(sawWrapUp, "the model's wrap-up was not emitted")
+	s.False(sawCanned, "the canned step-limit line was pasted over the model's own wrap-up")
+}
+
 // TestProviderFailureEndsTheTurnHonestly: a terminal provider error is a
 // provider_failure stop, surfaced as an error event.
 func (s *LoopSuite) TestProviderFailureEndsTheTurnHonestly() {
