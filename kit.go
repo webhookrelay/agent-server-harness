@@ -124,19 +124,33 @@ func (k *Kit) execute(tool Tool) Runner {
 	return func(ctx context.Context, call Call) Output {
 		if missing := call.Grant.Shortfall(tool.Needs); missing != 0 {
 			short := Scope{Domain: tool.Needs.Domain, Access: missing}
-			return Output{
-				Body: fmt.Sprintf(
-					"%s is not available in this session, which does not allow %s. "+
-						"Tell the user plainly that you cannot do this and what you would "+
-						"have done. Do not look for another tool that achieves the same thing.",
-					tool.Name, short.describe()),
-				Failed:  true,
-				Refused: true,
-				Missing: short,
-				Label:   fmt.Sprintf("refused: needs %s", short),
-			}
+			return Refusal(tool.Name, short, "")
 		}
 		return invokeSafely(ctx, tool, call.Args)
+	}
+}
+
+// Refusal builds the output for a call stopped by authorization. Feedback,
+// when present, is the human's own words on why — the difference between a
+// dead end and a steer, so it goes to the model verbatim.
+func Refusal(tool string, missing Scope, feedback string) Output {
+	body := fmt.Sprintf(
+		"%s is not available in this session, which does not allow %s. "+
+			"Tell the user plainly that you cannot do this and what you would "+
+			"have done. Do not look for another tool that achieves the same thing.",
+		tool, missing.describe())
+	if feedback != "" {
+		body = fmt.Sprintf(
+			"%s was not approved. The user said: %q. Take that into account — "+
+				"adjust your approach or ask a clarifying question rather than "+
+				"retrying the same call.", tool, feedback)
+	}
+	return Output{
+		Body:    body,
+		Failed:  true,
+		Refused: true,
+		Missing: missing,
+		Label:   fmt.Sprintf("refused: needs %s", missing),
 	}
 }
 
@@ -218,18 +232,24 @@ func Record(fn func(ctx context.Context, t Trace)) Guard {
 }
 
 // AskFirst routes calls the grant does not cover to a decision function. It is
-// the human-in-the-loop seam: return true and the call proceeds with exactly
-// the access it was missing, and nothing more.
+// the human-in-the-loop seam: approve, and the call proceeds with exactly the
+// access it was missing, and nothing more. Deny with feedback, and the
+// human's words become the tool result — the model reads why and adjusts,
+// instead of hitting the same wall reworded.
 //
 // The widened grant lives only for this call. Session.Widen is the counterpart
 // for a decision that should last the rest of the conversation.
-func AskFirst(decide func(ctx context.Context, tool string, missing Scope) bool) Guard {
+func AskFirst(decide func(ctx context.Context, tool string, missing Scope) (approve bool, feedback string)) Guard {
 	return func(next Runner) Runner {
 		return func(ctx context.Context, call Call) Output {
 			if missing := call.Grant.Shortfall(call.Needs); missing != 0 {
 				short := Scope{Domain: call.Needs.Domain, Access: missing}
-				if decide(ctx, call.Tool, short) {
+				approve, feedback := decide(ctx, call.Tool, short)
+				switch {
+				case approve:
 					call.Grant = call.Grant.Plus(short)
+				case feedback != "":
+					return Refusal(call.Tool, short, feedback)
 				}
 			}
 			return next(ctx, call)

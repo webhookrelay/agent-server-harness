@@ -133,9 +133,9 @@ func TestAvailableHidesUnpermittedTools(t *testing.T) {
 func TestAskFirstGuardWidensOnlyWhatWasMissing(t *testing.T) {
 	var askedFor Scope
 	k := mustKit(t, writer, eraser).Guarded(
-		AskFirst(func(_ context.Context, _ string, missing Scope) bool {
+		AskFirst(func(_ context.Context, _ string, missing Scope) (bool, string) {
 			askedFor = missing
-			return missing.Access == Change
+			return missing.Access == Change, ""
 		}))
 
 	if out := k.Run(context.Background(), Call{Tool: "writer", Grant: Advisor}); out.Refused {
@@ -146,6 +146,27 @@ func TestAskFirstGuardWidensOnlyWhatWasMissing(t *testing.T) {
 	}
 	if out := k.Run(context.Background(), Call{Tool: "eraser", Grant: Advisor}); !out.Refused {
 		t.Fatal("a declined approval let the call through")
+	}
+}
+
+// A denial with feedback puts the human's words in front of the model. The
+// refusal must stay a refusal — same Missing, same event shape — with the
+// reason embedded, or the host's precise-approval UX loses the reply channel.
+func TestAskFirstDenialCarriesTheUsersFeedback(t *testing.T) {
+	k := mustKit(t, eraser).Guarded(
+		AskFirst(func(_ context.Context, _ string, _ Scope) (bool, string) {
+			return false, "not during the release freeze, ask me tomorrow"
+		}))
+
+	out := k.Run(context.Background(), Call{Tool: "eraser", Grant: Advisor})
+	if !out.Refused {
+		t.Fatal("a denied call was not refused")
+	}
+	if out.Missing != Need(DomainRouting, Drop) {
+		t.Errorf("refusal lost the missing scope: %s", out.Missing)
+	}
+	if !strings.Contains(out.Body, "release freeze") {
+		t.Errorf("the user's feedback never reached the model: %q", out.Body)
 	}
 }
 

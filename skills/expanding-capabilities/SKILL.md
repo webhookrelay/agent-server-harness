@@ -171,6 +171,8 @@ on what is being asked for without looking the tool up.
   renders after a refusal. The refusal event already carries the exact missing
   access, so the question can be specific.
 - **`AskFirst` guard** decides per call and widens by exactly the shortfall.
+  A denial can carry the human's feedback, which becomes the tool result the
+  model reads — steer, not just stop.
   Right for a "confirm every deletion" policy.
 
 Do not build a third. If neither fits, the thing you want is probably a

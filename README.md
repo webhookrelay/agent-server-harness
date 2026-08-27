@@ -297,8 +297,9 @@ so the agent stops working around a limit that has lifted.
 For a per-call decision ("confirm every deletion"), install a guard instead:
 
 ```go
-kit = kit.Guarded(harness.AskFirst(func(ctx context.Context, tool string, missing harness.Scope) bool {
-    return promptOperator(tool, missing)   // widens by exactly the shortfall
+kit = kit.Guarded(harness.AskFirst(func(ctx context.Context, tool string, missing harness.Scope) (bool, string) {
+    ok, why := promptOperator(tool, missing) // widens by exactly the shortfall
+    return ok, why                           // on deny, the operator's words go to the model
 }))
 ```
 
