@@ -1,0 +1,456 @@
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
+)
+
+// Budget bounds one session. Every field is a hard stop: exhausting one ends
+// the turn with an explicit StopCause, never a fabricated completion.
+type Budget struct {
+	// MaxIterations caps model round trips per turn.
+	MaxIterations int
+	// MaxTokens caps cumulative tokens per turn across all round trips.
+	MaxTokens int
+	// PerToolTimeout bounds a single tool call. Enforced by the LimitDuration
+	// guard, which NewSession does not install for you — a host that wants it
+	// adds it to the kit, so the guard chain stays the single place a call can
+	// be intercepted.
+	PerToolTimeout time.Duration
+	// TurnTimeout bounds one user message end to end.
+	TurnTimeout time.Duration
+	// MaxOutputTokens caps a single model response.
+	MaxOutputTokens int
+}
+
+// DefaultBudget is a conservative starting point for an interactive session.
+func DefaultBudget() Budget {
+	return Budget{
+		MaxIterations:   24,
+		MaxTokens:       400_000,
+		PerToolTimeout:  20 * time.Second,
+		TurnTimeout:     5 * time.Minute,
+		MaxOutputTokens: 16000,
+	}
+}
+
+func (b Budget) withDefaults() Budget {
+	d := DefaultBudget()
+	if b.MaxIterations <= 0 {
+		b.MaxIterations = d.MaxIterations
+	}
+	if b.MaxTokens <= 0 {
+		b.MaxTokens = d.MaxTokens
+	}
+	if b.PerToolTimeout <= 0 {
+		b.PerToolTimeout = d.PerToolTimeout
+	}
+	if b.TurnTimeout <= 0 {
+		b.TurnTimeout = d.TurnTimeout
+	}
+	if b.MaxOutputTokens <= 0 {
+		b.MaxOutputTokens = d.MaxOutputTokens
+	}
+	return b
+}
+
+// Setup are the collaborators a session needs. Provider, Kit and Prompt are
+// required: a session missing one is a wiring bug, and letting it degrade
+// silently would hide that until production.
+type Setup struct {
+	Provider llm.Provider
+	Kit      *Kit
+	// Grant is what this session may do. Build the prompt from the same grant.
+	Grant Grant
+	// Prompt is the system prompt. Build it with BuildPrompt.
+	Prompt string
+	// Logger is optional; slog.Default() is used when nil.
+	Logger *slog.Logger
+	// Retries bounds provider retries on transient failures. Zero means 2.
+	Retries int
+
+	// History seeds the conversation, for a session resumed from a store.
+	// Messages carry only the provider-neutral fields; provider-specific
+	// extras (Anthropic thinking blocks, say) are not restored, and every
+	// provider rebuilds its wire format from the neutral parts.
+	History []llm.Message
+	// OnTurn, when set, is called at the end of every turn with a copy of
+	// the full history and the turn's outcome — the persistence seam a
+	// session store hooks. It runs on the session goroutine: keep it quick,
+	// and treat storage failure as the host's problem to log, not a reason
+	// to interrupt the conversation.
+	OnTurn func(history []llm.Message, cause StopCause, totals UsageTotals)
+}
+
+var (
+	ErrNoProvider = errors.New("harness: Setup.Provider is required")
+	ErrNoKit      = errors.New("harness: Setup.Kit is required")
+	ErrNoPrompt   = errors.New("harness: Setup.Prompt is required")
+	ErrSessionEnd = errors.New("harness: session closed")
+)
+
+// Session is one conversation, running as a goroutine in the host process.
+// Send a message, range over Events until EventDone, repeat. The message
+// history is retained across turns.
+type Session struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	setup  Setup
+	budget Budget
+	log    *slog.Logger
+
+	in     chan string
+	out    chan Event
+	widen  chan Scope
+	closed sync.Once
+
+	// grant and history are owned by the run goroutine. Widen posts to the
+	// widen channel rather than touching grant, so there is exactly one writer.
+	grant   Grant
+	history []llm.Message
+}
+
+// NewSession starts a session goroutine. The caller must Close it.
+func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, error) {
+	switch {
+	case setup.Provider == nil:
+		return nil, ErrNoProvider
+	case setup.Kit == nil:
+		return nil, ErrNoKit
+	case setup.Prompt == "":
+		return nil, ErrNoPrompt
+	}
+	if setup.Logger == nil {
+		setup.Logger = slog.Default()
+	}
+	if setup.Retries <= 0 {
+		setup.Retries = 2
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Session{
+		ctx:    ctx,
+		cancel: cancel,
+		setup:  setup,
+		budget: budget.withDefaults(),
+		grant:  setup.Grant,
+		log:    setup.Logger.With("grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
+		in:     make(chan string),
+		out:    make(chan Event, 32),
+		widen:  make(chan Scope, 4),
+		// The seed is copied so a caller reusing its slice cannot mutate a
+		// running conversation.
+		history: append([]llm.Message(nil), setup.History...),
+	}
+	go s.run()
+	return s, nil
+}
+
+// Widen adds a scope to the session's grant for the rest of the conversation.
+//
+// This is the approval seam. When the agent is refused, the refusal event
+// carries exactly the access it lacked; a host can show the user a specific
+// question ("allow this agent to change routing?") and call Widen on yes. The
+// next turn sees the widened grant, including in the tool list the model is
+// shown, so the agent stops planning around a limit that no longer applies.
+//
+// For a decision that should apply to one call only, install the AskFirst guard
+// on the kit instead.
+func (s *Session) Widen(scope Scope) error {
+	if err := scope.valid(); err != nil {
+		return err
+	}
+	select {
+	case s.widen <- scope:
+		return nil
+	case <-s.ctx.Done():
+		return ErrSessionEnd
+	}
+}
+
+// Grant reports the session's current grant. It is a snapshot: a Widen in
+// flight may not be reflected yet.
+func (s *Session) Grant() Grant { return s.grant }
+
+// Send queues a user message. It blocks until the session picks it up or the
+// session ends.
+func (s *Session) Send(text string) error {
+	select {
+	case s.in <- text:
+		return nil
+	case <-s.ctx.Done():
+		return ErrSessionEnd
+	}
+}
+
+// Events is the output stream. It is closed when the session ends.
+func (s *Session) Events() <-chan Event { return s.out }
+
+// Close ends the session and releases its goroutine. Safe to call repeatedly.
+func (s *Session) Close() {
+	s.closed.Do(func() { s.cancel() })
+}
+
+// run owns the session goroutine. The recover is not defensive decoration: a
+// panic in a session must not take down the backend process it is embedded in.
+func (s *Session) run() {
+	defer close(s.out)
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("session panicked", "panic", r)
+			s.emit(Event{Type: EventError, Text: "the agent crashed and the turn was abandoned"})
+		}
+	}()
+
+	s.log.Info("session started")
+	defer s.log.Info("session ended")
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case scope := <-s.widen:
+			s.grant = s.grant.Plus(scope)
+			s.log.Info("grant widened", "scope", scope.String(), "grant", s.grant.String())
+		case text, ok := <-s.in:
+			if !ok {
+				return
+			}
+			s.drain()
+			s.turn(text)
+		}
+	}
+}
+
+// drain applies any elevation that arrived while the session was idle, so a
+// turn always starts from the newest grant.
+func (s *Session) drain() {
+	for {
+		select {
+		case scope := <-s.widen:
+			s.grant = s.grant.Plus(scope)
+			s.log.Info("grant widened", "scope", scope.String(), "grant", s.grant.String())
+		default:
+			return
+		}
+	}
+}
+
+// turn drives one user message to completion.
+func (s *Session) turn(text string) {
+	ctx, cancel := context.WithTimeout(s.ctx, s.budget.TurnTimeout)
+	defer cancel()
+
+	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: text})
+
+	totals := UsageTotals{}
+	cause := s.loop(ctx, &totals)
+
+	if msg := cause.explain(); msg != "" {
+		s.emit(Event{Type: EventText, Text: msg})
+	}
+	if s.setup.OnTurn != nil {
+		s.setup.OnTurn(append([]llm.Message(nil), s.history...), cause, totals)
+	}
+	s.emit(Event{Type: EventDone, Reason: cause, Usage: &totals})
+}
+
+// loop is the inner agent loop: infer, dispatch tools, append results, repeat.
+func (s *Session) loop(ctx context.Context, totals *UsageTotals) StopCause {
+	tools := toolDefs(s.setup.Kit.Available(s.grant))
+
+	for iteration := 1; ; iteration++ {
+		if iteration > s.budget.MaxIterations {
+			s.log.Warn("iteration budget exhausted", "max", s.budget.MaxIterations)
+			return StopCauseMaxIter
+		}
+		if totals.InputTokens+totals.OutputTokens >= s.budget.MaxTokens {
+			s.log.Warn("token budget exhausted", "max", s.budget.MaxTokens, "spent", totals.InputTokens+totals.OutputTokens)
+			return StopCauseTokenBudget
+		}
+		totals.Iterations = iteration
+
+		resp, err := s.infer(ctx, llm.Request{
+			System:    s.setup.Prompt,
+			Messages:  s.history,
+			Tools:     tools,
+			MaxTokens: s.budget.MaxOutputTokens,
+		})
+		if err != nil {
+			return s.classifyLoopError(ctx, err)
+		}
+
+		totals.InputTokens += resp.Usage.InputTokens
+		totals.OutputTokens += resp.Usage.OutputTokens
+		totals.CacheRead += resp.Usage.CacheRead
+		totals.CacheWrite += resp.Usage.CacheWrite
+
+		s.history = append(s.history, resp.Message)
+
+		if resp.Message.Text != "" {
+			s.emit(Event{Type: EventText, Text: resp.Message.Text, Iteration: iteration})
+		}
+
+		if resp.StopReason == llm.StopRefusal {
+			if resp.Refusal != "" {
+				s.emit(Event{Type: EventError, Text: resp.Refusal, Iteration: iteration})
+			}
+			return StopCauseRefusal
+		}
+
+		// A turn cut off at max_tokens may carry a truncated tool call: the
+		// arguments JSON can be syntactically complete but semantically short.
+		// Executing it would act on arguments the model never finished choosing,
+		// so every call in the turn is failed back instead.
+		if resp.StopReason == llm.StopMaxTokens && len(resp.Message.ToolCalls) > 0 {
+			s.log.Warn("turn truncated with pending tool calls", "calls", len(resp.Message.ToolCalls))
+			s.history = append(s.history, truncatedResults(resp.Message.ToolCalls))
+			continue
+		}
+
+		if len(resp.Message.ToolCalls) == 0 {
+			return StopCauseComplete
+		}
+
+		results, canceled := s.runCalls(ctx, resp.Message.ToolCalls, iteration, totals)
+		if canceled {
+			return StopCauseCanceled
+		}
+		// All results for one assistant turn go back in a single user message.
+		s.history = append(s.history, llm.Message{Role: llm.RoleUser, ToolResults: results})
+
+		s.emit(Event{Type: EventUsage, Iteration: iteration, Usage: copyTotals(totals)})
+	}
+}
+
+// runCalls executes a turn's tool calls one at a time.
+//
+// Sequential is deliberate. A scope is declared per tool, not per call, so the
+// kit cannot tell a harmless call from a destructive one of the same tool — and
+// two concurrent writes to the same bucket are precisely the race it could not
+// prevent. Parallelism here would buy latency and cost correctness.
+func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration int, totals *UsageTotals) ([]llm.ToolResult, bool) {
+	results := make([]llm.ToolResult, 0, len(calls))
+	for _, call := range calls {
+		if ctx.Err() != nil {
+			return results, true
+		}
+		totals.ToolCalls++
+
+		s.emit(Event{
+			Type: EventToolCall, Tool: call.Name, Input: call.Input, Iteration: iteration,
+		})
+
+		out := s.setup.Kit.Run(ctx, Call{
+			Tool: call.Name, Args: call.Input, Grant: s.grant,
+		})
+
+		if ctx.Err() != nil {
+			return results, true
+		}
+
+		ev := Event{
+			Type: EventToolResult, Tool: call.Name, Summary: out.summary(),
+			IsError: out.Failed, Iteration: iteration,
+		}
+		if out.Refused {
+			// A refusal is not a tool error. The host needs to distinguish them
+			// to offer the user a precise approval, so it gets its own event
+			// carrying exactly the access that was lacking.
+			ev.Type = EventRefused
+			ev.Needs = out.Missing.String()
+		}
+		s.emit(ev)
+
+		results = append(results, llm.ToolResult{
+			CallID: call.ID, Content: out.Body, IsError: out.Failed,
+		})
+	}
+	return results, false
+}
+
+// infer calls the provider, retrying failures the provider marked transient.
+func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(1<<(attempt-1)) * time.Second
+			s.log.Warn("retrying inference", "attempt", attempt, "delay", delay, "err", lastErr)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		resp, err := s.setup.Provider.Infer(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !llm.IsRetryable(err) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("inference failed after %d attempts: %w", s.setup.Retries+1, lastErr)
+}
+
+func (s *Session) classifyLoopError(ctx context.Context, err error) StopCause {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return StopCauseCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		if ctx.Err() != nil {
+			return StopCauseDeadline
+		}
+		return StopCauseProviderFail
+	default:
+		s.log.Error("inference failed", "err", err)
+		s.emit(Event{Type: EventError, Text: "the model backend failed: " + err.Error()})
+		return StopCauseProviderFail
+	}
+}
+
+// emit publishes an event, dropping it if the session is ending. A slow or
+// vanished consumer must not wedge the session goroutine.
+func (s *Session) emit(ev Event) {
+	ev.At = time.Now().UTC()
+	select {
+	case s.out <- ev:
+	case <-s.ctx.Done():
+	}
+}
+
+func truncatedResults(calls []llm.ToolCall) llm.Message {
+	results := make([]llm.ToolResult, 0, len(calls))
+	for _, c := range calls {
+		results = append(results, llm.ToolResult{
+			CallID: c.ID,
+			Content: "This call was not run: your turn was cut off at the output limit, " +
+				"so the arguments may be incomplete. Re-issue it with a shorter turn.",
+			IsError: true,
+		})
+	}
+	return llm.Message{Role: llm.RoleUser, ToolResults: results}
+}
+
+func toolDefs(tools []Tool) []llm.ToolDef {
+	out := make([]llm.ToolDef, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, llm.ToolDef{
+			Name: t.Name, Description: t.Purpose, Schema: t.Params.JSONSchema(),
+		})
+	}
+	return out
+}
+
+func copyTotals(t *UsageTotals) *UsageTotals {
+	c := *t
+	return &c
+}

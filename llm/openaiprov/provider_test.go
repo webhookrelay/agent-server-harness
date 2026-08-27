@@ -1,0 +1,148 @@
+package openaiprov
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
+)
+
+// The mapping between the harness's message shape and OpenAI roles is what
+// this package decides; the tests pin it. Everything else — whether a given
+// server honours max_tokens, say — is the server's problem.
+
+func serve(t *testing.T, status int, body string, captured *map[string]any) *Provider {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if captured != nil {
+			raw, _ := io.ReadAll(r.Body)
+			*captured = map[string]any{}
+			_ = json.Unmarshal(raw, captured)
+			(*captured)["_auth"] = r.Header.Get("Authorization")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return New(Config{BaseURL: srv.URL, APIKey: "sk-test", Model: "glm-test"})
+}
+
+const toolCallBody = `{
+  "choices": [{
+    "message": {
+      "content": "",
+      "tool_calls": [{"id": "call-1", "type": "function",
+        "function": {"name": "relay_buckets", "arguments": "{\"x\":1}"}}]
+    },
+    "finish_reason": "tool_calls"
+  }],
+  "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+}`
+
+func TestToolCallsAndResultsRoundTrip(t *testing.T) {
+	var captured map[string]any
+	p := serve(t, 200, toolCallBody, &captured)
+
+	resp, err := p.Infer(context.Background(), llm.Request{
+		System: "be brief",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Text: "list my buckets"},
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "prev-1", Name: "relay_account", Input: json.RawMessage(`{}`)},
+			}},
+			{Role: llm.RoleUser, ToolResults: []llm.ToolResult{
+				{CallID: "prev-1", Content: "plan: eval"},
+			}},
+		},
+		Tools: []llm.ToolDef{{Name: "relay_buckets", Description: "list buckets"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StopReason != llm.StopToolUse {
+		t.Fatalf("a tool-call turn mapped to %s", resp.StopReason)
+	}
+	if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Name != "relay_buckets" {
+		t.Fatalf("tool call lost in mapping: %+v", resp.Message)
+	}
+	if string(resp.Message.ToolCalls[0].Input) != `{"x":1}` {
+		t.Fatalf("arguments string was not preserved as raw JSON: %s", resp.Message.ToolCalls[0].Input)
+	}
+	if resp.Usage.InputTokens != 10 || resp.Usage.OutputTokens != 5 {
+		t.Fatalf("usage lost: %+v", resp.Usage)
+	}
+
+	if captured["_auth"] != "Bearer sk-test" {
+		t.Fatalf("token not sent as a bearer: %v", captured["_auth"])
+	}
+	msgs := captured["messages"].([]any)
+	roles := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		roles = append(roles, m.(map[string]any)["role"].(string))
+	}
+	// A harness user message carrying a tool result must become a "tool" role
+	// message, not a user message: servers reject results framed any other way.
+	want := []string{"system", "user", "assistant", "tool"}
+	if len(roles) != len(want) {
+		t.Fatalf("wire roles %v, want %v", roles, want)
+	}
+	for i := range want {
+		if roles[i] != want[i] {
+			t.Fatalf("wire roles %v, want %v", roles, want)
+		}
+	}
+	tool := msgs[3].(map[string]any)
+	if tool["tool_call_id"] != "prev-1" || tool["content"] != "plan: eval" {
+		t.Fatalf("tool result mis-framed: %v", tool)
+	}
+}
+
+func TestServerErrorsAreClassified(t *testing.T) {
+	p := serve(t, 500, `{"error":{"message":"boom"}}`, nil)
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err == nil || !llm.IsRetryable(err) {
+		t.Fatalf("a 500 should be retryable, got %v", err)
+	}
+
+	p = serve(t, 400, `{"error":{"message":"bad request"}}`, nil)
+	_, err = p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err == nil || llm.IsRetryable(err) {
+		t.Fatalf("a 400 must be terminal, got %v", err)
+	}
+}
+
+func TestEmptyTurnIsFlagged(t *testing.T) {
+	p := serve(t, 200, `{"choices":[{"message":{"content":""},"finish_reason":"stop"}],"usage":{}}`, nil)
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != llm.ErrNoContent {
+		t.Fatalf("an empty turn should surface ErrNoContent, got %v", err)
+	}
+}
+
+func TestMissingArgumentsBecomeAnEmptyObject(t *testing.T) {
+	body := `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c","type":"function",
+	  "function":{"name":"relay_account","arguments":""}}]},"finish_reason":"tool_calls"}],"usage":{}}`
+	p := serve(t, 200, body, nil)
+	resp, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// json.RawMessage("") would poison the history on the next request.
+	if string(resp.Message.ToolCalls[0].Input) != "{}" {
+		t.Fatalf("empty arguments not normalised: %q", resp.Message.ToolCalls[0].Input)
+	}
+}

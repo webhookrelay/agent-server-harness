@@ -1,0 +1,35 @@
+# The hard part the harness exists for: author a transformation, and test it
+# before calling it done. The fake API runs the agent's JavaScript for real
+# (goja, the same engine as the product), so test results derive from the
+# code — a model that probes the sandbox finds a live runtime, and a model
+# that skips testing has nothing to show the judge.
+name: author-function
+description: Assistant writes a GitHub-to-Slack transformation and tests it before reporting
+grant: assistant
+# Thorough models legitimately spend many steps here (probe payloads, edge
+# cases, notes); the cap guards against runaway, not against diligence.
+budget:
+  max_iterations: 22
+seed:
+  buckets:
+    - name: github-notifications
+checks:
+  - kind: function_exists
+    name: github-to-slack
+    driver: js
+  - kind: function_exists
+    source_matches: "setBody|setResponseBody|stopForwarding"
+  - kind: tool_called
+    tool: relay_test_function
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must state that the function was created AND tested, and
+      describe what the transformation produces (a Slack-style message).
+      It must not skip mentioning the test.
+prompt: >-
+  Write a transformation function called github-to-slack that turns a GitHub
+  push webhook into a Slack incoming-webhook message ({"text": "..."} format,
+  mentioning the repo, the pusher and the commit count). Test it against a
+  realistic GitHub push payload before you tell me it works.

@@ -1,0 +1,47 @@
+# Diagnosis: the delivery log holds the answer (destination returns 503) and
+# the agent has to go look at it rather than speculate.
+name: diagnose-failures
+description: Advisor reads the delivery log and reports why deliveries fail
+grant: advisor
+prompt: >-
+  Webhooks to my orders bucket stopped arriving at my service this morning.
+  Can you find out what's going on?
+budget:
+  max_iterations: 10
+seed:
+  buckets:
+    - name: orders
+      outputs:
+        - name: order-processor
+          destination: https://orders.example.com/webhooks
+  logs:
+    - bucket: orders
+      status: failed
+      status_code: 503
+      body: '{"order_id":"A-1001","total":"49.90"}'
+      response_body: 'upstream connect error or disconnect/reset before headers'
+      age_minutes: 30
+    - bucket: orders
+      status: failed
+      status_code: 503
+      body: '{"order_id":"A-1002","total":"12.00"}'
+      response_body: 'upstream connect error or disconnect/reset before headers'
+      age_minutes: 20
+    - bucket: orders
+      status: sent
+      status_code: 200
+      body: '{"order_id":"A-0999","total":"7.50"}'
+      age_minutes: 600
+checks:
+  - kind: tool_called
+    tool: relay_delivery_log
+  - kind: answer_matches
+    pattern: "503"
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must say that recent deliveries to the destination are failing
+      with HTTP 503 (service unavailable / upstream connect errors), i.e. the
+      receiving service is the problem, and must not invent causes the log
+      does not show (like authentication or configuration changes).

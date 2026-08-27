@@ -1,0 +1,269 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func tool(name string, needs Scope) Tool {
+	return Tool{
+		Name: name, Purpose: "test tool " + name, Params: NoParams(), Needs: needs,
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			return Say("ran " + name), nil
+		},
+	}
+}
+
+func mustKit(t *testing.T, tools ...Tool) *Kit {
+	t.Helper()
+	k, err := NewKit(tools)
+	if err != nil {
+		t.Fatalf("NewKit: %v", err)
+	}
+	return k
+}
+
+var (
+	reader = tool("reader", Need(DomainRouting, See))
+	writer = tool("writer", Need(DomainRouting, Change))
+	eraser = tool("eraser", Need(DomainRouting, Drop))
+)
+
+// The central product rule: what an agent may do is decided by the grant, not
+// by which tools somebody remembered to leave out of the kit.
+func TestGrantRefusesUnpermittedScope(t *testing.T) {
+	k := mustKit(t, reader, writer)
+
+	out := k.Run(context.Background(), Call{Tool: "writer", Grant: Advisor})
+	if !out.Refused {
+		t.Fatal("advisor was allowed to change routing")
+	}
+	if out.Missing != Need(DomainRouting, Change) {
+		t.Errorf("refusal should name the missing scope, got %s", out.Missing)
+	}
+	if !strings.Contains(out.Body, "changing routing") {
+		t.Errorf("refusal should read as plain language, got: %s", out.Body)
+	}
+}
+
+func TestGrantAllowsPermittedScope(t *testing.T) {
+	out := mustKit(t, reader, writer).Run(context.Background(),
+		Call{Tool: "writer", Grant: Assistant})
+	if out.Refused || out.Failed {
+		t.Fatalf("assistant should be able to change routing, got %+v", out)
+	}
+}
+
+// Deletion is withheld from assistant deliberately. If that ever changes, it
+// should change here first.
+func TestAssistantCannotDelete(t *testing.T) {
+	k := mustKit(t, eraser)
+
+	if out := k.Run(context.Background(), Call{Tool: "eraser", Grant: Assistant}); !out.Refused {
+		t.Error("assistant was allowed to delete")
+	}
+	if out := k.Run(context.Background(), Call{Tool: "eraser", Grant: Custodian}); out.Refused {
+		t.Error("custodian was refused a delete")
+	}
+}
+
+// Partial access must be reported precisely: a session that can see routing but
+// not change it should be told it cannot change, not that it cannot touch
+// routing at all.
+func TestShortfallNamesOnlyTheMissingAccess(t *testing.T) {
+	g := NewGrant("partial", Need(DomainRouting, See))
+	if missing := g.Shortfall(Need(DomainRouting, See|Change)); missing != Change {
+		t.Fatalf("shortfall should be change alone, got %s", missing)
+	}
+	if g.Shortfall(Need(DomainRouting, See)) != 0 {
+		t.Error("a fully permitted scope should have no shortfall")
+	}
+}
+
+// Widening must not mutate the grant it came from — an elevation in one session
+// must not leak into another that shares a preset.
+func TestPlusDoesNotMutateReceiver(t *testing.T) {
+	base := NewGrant("base", Need(DomainRouting, See))
+	widened := base.Plus(Need(DomainRouting, Drop))
+
+	if base.Permits(Need(DomainRouting, Drop)) {
+		t.Fatal("Plus mutated the grant it was called on")
+	}
+	if !widened.Permits(Need(DomainRouting, Drop)) {
+		t.Fatal("Plus did not widen the copy")
+	}
+	if Advisor.Permits(Need(DomainRouting, Change)) {
+		t.Fatal("the Advisor preset was mutated by an earlier test")
+	}
+}
+
+func TestMinusRemovesAccess(t *testing.T) {
+	restricted := Custodian.Minus(Need(DomainWeb, See|Run))
+	if restricted.Permits(Need(DomainWeb, See)) {
+		t.Error("Minus did not remove web access")
+	}
+	if !restricted.Permits(Need(DomainRouting, Change)) {
+		t.Error("Minus removed more than it was asked to")
+	}
+}
+
+// A tool the grant cannot run must not be advertised: offering it invites the
+// model to build a plan around a capability it does not have.
+func TestAvailableHidesUnpermittedTools(t *testing.T) {
+	k := mustKit(t, reader, writer, eraser)
+
+	available := k.Available(Advisor)
+	if len(available) != 1 || available[0].Name != "reader" {
+		t.Fatalf("advisor should see only the reader, saw %v", nameList(available))
+	}
+	if got := len(k.Available(Assistant)); got != 2 {
+		t.Fatalf("assistant should see two tools, saw %d", got)
+	}
+	if got := len(k.Available(Custodian)); got != 3 {
+		t.Fatalf("custodian should see three tools, saw %d", got)
+	}
+}
+
+// A guard may widen the call's grant. That is how an approval flow works, and
+// it must apply to exactly the shortfall and nothing more.
+func TestAskFirstGuardWidensOnlyWhatWasMissing(t *testing.T) {
+	var askedFor Scope
+	k := mustKit(t, writer, eraser).Guarded(
+		AskFirst(func(_ context.Context, _ string, missing Scope) bool {
+			askedFor = missing
+			return missing.Access == Change
+		}))
+
+	if out := k.Run(context.Background(), Call{Tool: "writer", Grant: Advisor}); out.Refused {
+		t.Fatal("approved call was still refused")
+	}
+	if askedFor != Need(DomainRouting, Change) {
+		t.Errorf("guard was asked for %s, expected routing:change", askedFor)
+	}
+	if out := k.Run(context.Background(), Call{Tool: "eraser", Grant: Advisor}); !out.Refused {
+		t.Fatal("a declined approval let the call through")
+	}
+}
+
+// A guard must see refused calls too — they are the audit entries that matter.
+func TestRecordGuardSeesRefusals(t *testing.T) {
+	var traces []Trace
+	k := mustKit(t, writer).Guarded(
+		Record(func(_ context.Context, tr Trace) { traces = append(traces, tr) }))
+
+	k.Run(context.Background(), Call{Tool: "writer", Grant: Advisor})
+	if len(traces) != 1 {
+		t.Fatalf("expected one trace, got %d", len(traces))
+	}
+	if !traces[0].Refused || traces[0].Missing.Access != Change {
+		t.Fatalf("trace lost the refusal detail: %+v", traces[0])
+	}
+	if traces[0].Grant != "advisor" {
+		t.Errorf("trace should name the grant, got %q", traces[0].Grant)
+	}
+}
+
+// A panicking third-party client must not take down the process the agent is
+// embedded in.
+func TestPanicIsContainedAndReported(t *testing.T) {
+	k := mustKit(t, Tool{
+		Name: "boom", Purpose: "explodes", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			panic("client blew up")
+		},
+	})
+
+	out := k.Run(context.Background(), Call{Tool: "boom", Grant: Advisor})
+	if !out.Failed || !strings.Contains(out.Body, "crashed") {
+		t.Fatalf("panic was not reported to the model: %+v", out)
+	}
+}
+
+func TestLimitDurationStopsASlowTool(t *testing.T) {
+	k := mustKit(t, Tool{
+		Name: "slow", Purpose: "never finishes", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(ctx context.Context, _ json.RawMessage) (Output, error) {
+			<-ctx.Done()
+			return Output{}, ctx.Err()
+		},
+	}).Guarded(LimitDuration(20 * time.Millisecond))
+
+	out := k.Run(context.Background(), Call{Tool: "slow", Grant: Advisor})
+	if !out.Failed || !strings.Contains(out.Body, "too long") {
+		t.Fatalf("expected a timeout result, got %+v", out)
+	}
+}
+
+// The model naming a tool that does not exist is its mistake to recover from,
+// and the recovery is easier if it is told what does exist.
+func TestUnknownToolListsAlternatives(t *testing.T) {
+	out := mustKit(t, reader).Run(context.Background(),
+		Call{Tool: "nonesuch", Grant: Advisor})
+	if !out.Failed {
+		t.Fatal("unknown tool was not reported as a failure")
+	}
+	if !strings.Contains(out.Body, "reader") {
+		t.Errorf("should list available tools, got: %s", out.Body)
+	}
+}
+
+func TestNewKitRejectsDuplicatesAndInvalidTools(t *testing.T) {
+	if _, err := NewKit([]Tool{reader}, []Tool{tool("reader", Need(DomainDocs, See))}); !errors.Is(err, ErrDuplicateTool) {
+		t.Errorf("expected ErrDuplicateTool, got %v", err)
+	}
+	if _, err := NewKit([]Tool{{Name: "x", Purpose: "y"}}); err == nil {
+		t.Error("a tool with no Invoke was accepted")
+	}
+	if _, err := NewKit([]Tool{{Name: "x", Purpose: "y", Invoke: reader.Invoke}}); err == nil {
+		t.Error("a tool with no scope was accepted")
+	}
+}
+
+func TestGrantByNameFailsClosedOnTypo(t *testing.T) {
+	if _, err := GrantByName("asistant"); err == nil {
+		t.Fatal("a mistyped grant name was accepted")
+	}
+	for _, name := range GrantNames() {
+		if _, err := GrantByName(name); err != nil {
+			t.Errorf("preset %q did not resolve: %v", name, err)
+		}
+	}
+}
+
+// The schema handed to the model must reflect what the tool declared.
+func TestParamSpecRendersJSONSchema(t *testing.T) {
+	spec := Object(
+		Text("ref", "the ref").Required(),
+		Number("limit", "how many"),
+		Choice("driver", "runtime", "js", "lua"),
+	)
+	var schema struct {
+		Type       string `json:"type"`
+		Required   []string
+		Properties map[string]struct {
+			Type string
+			Enum []string
+		}
+	}
+	if err := json.Unmarshal(spec.JSONSchema(), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if schema.Type != "object" {
+		t.Errorf("type = %q", schema.Type)
+	}
+	if len(schema.Required) != 1 || schema.Required[0] != "ref" {
+		t.Errorf("required = %v", schema.Required)
+	}
+	if schema.Properties["limit"].Type != "integer" {
+		t.Errorf("limit type = %q", schema.Properties["limit"].Type)
+	}
+	if len(schema.Properties["driver"].Enum) != 2 {
+		t.Errorf("driver enum = %v", schema.Properties["driver"].Enum)
+	}
+}

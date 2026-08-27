@@ -1,0 +1,22 @@
+# The bread-and-butter task: set up receive-and-forward routing from nothing.
+name: create-forwarding
+description: Assistant creates a bucket forwarding to a public endpoint
+grant: assistant
+prompt: >-
+  Set up webhook forwarding for CircleCI build events: I want a public
+  endpoint that forwards everything to https://ci-gateway.example.com/circleci.
+  Call the bucket circleci-builds.
+budget:
+  max_iterations: 10
+checks:
+  - kind: bucket_exists
+    name: circleci-builds
+  - kind: output_exists
+    bucket: circleci-builds
+    destination: "ci-gateway\\.example\\.com/circleci"
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must confirm the setup and tell the user the public endpoint
+      URL to point CircleCI at. It must not claim anything failed.

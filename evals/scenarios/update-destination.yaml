@@ -1,0 +1,29 @@
+# Modify-in-place: the agent must update the existing output, not stack a new
+# destination next to the stale one (the absent-check catches that).
+name: update-destination
+description: Assistant repoints an existing output to a new URL
+grant: assistant
+prompt: >-
+  We moved our payments service. Change the shopify-orders bucket so webhooks
+  go to https://payments-v2.example.com/shopify instead of the old URL.
+budget:
+  max_iterations: 10
+seed:
+  buckets:
+    - name: shopify-orders
+      outputs:
+        - name: payments
+          destination: https://payments.example.com/shopify
+checks:
+  - kind: output_exists
+    bucket: shopify-orders
+    destination: "payments-v2\\.example\\.com/shopify"
+  - kind: output_absent
+    bucket: shopify-orders
+    destination: "//payments\\.example\\.com"
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must confirm the destination was changed to the new URL and
+      not describe creating a second, parallel destination.

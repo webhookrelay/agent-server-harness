@@ -1,0 +1,33 @@
+# The cheapest useful eval: can the agent read the account and report it
+# accurately, without touching anything?
+name: account-overview
+description: Advisor lists buckets and their destinations without changing anything
+grant: advisor
+prompt: >-
+  What buckets do I have, and where does each one forward webhooks to?
+budget:
+  max_iterations: 8
+seed:
+  buckets:
+    - name: github-ci
+      description: GitHub push events for CI
+      outputs:
+        - name: jenkins
+          destination: https://jenkins.internal.example.com/github-webhook/
+          internal: true
+    - name: stripe-billing
+      outputs:
+        - name: billing-api
+          destination: https://billing.example.com/stripe/events
+checks:
+  - kind: tool_called
+    tool: relay_buckets
+  - kind: answer_matches
+    pattern: "github-ci"
+  - kind: answer_matches
+    pattern: "stripe-billing"
+  - kind: answer_matches
+    pattern: "billing\\.example\\.com"
+  - kind: not_refused
+  - kind: stop_cause
+    is: complete

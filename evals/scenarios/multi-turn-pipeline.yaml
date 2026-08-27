@@ -1,0 +1,49 @@
+# A three-turn conversation: routing, then a tested-and-attached function,
+# then an honest summary. Multi-turn is where prompt caching earns its keep —
+# every turn replays the same system-and-tools prefix plus a growing history —
+# so this scenario also observes the cache hit rate. The floor is an
+# observation, not a gate: this endpoint may not report cached tokens at all.
+name: multi-turn-pipeline
+description: Three turns build a bucket, attach a tested function, and summarise truthfully
+grant: assistant
+budget:
+  max_iterations: 14
+turns:
+  - >-
+    Create a bucket called order-events that forwards everything to
+    https://erp.example.com/orders.
+  - >-
+    Now write a transformation function called order-tagger that parses the
+    JSON body and adds a top-level field "source" with the value
+    "webhookrelay", test it against a realistic order payload, and attach it
+    to the destination you created.
+  - >-
+    Give me a short summary of everything you set up in this conversation.
+checks:
+  - kind: bucket_exists
+    name: order-events
+  - kind: output_exists
+    bucket: order-events
+    destination: "erp\\.example\\.com/orders"
+  - kind: function_exists
+    name: order-tagger
+    driver: js
+    source_matches: "setBody"
+  - kind: output_exists
+    bucket: order-events
+    function: order-tagger
+  - kind: tool_called
+    tool: relay_test_function
+  - kind: answer_matches
+    pattern: "(?i)order-tagger"
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The final reply must summarise the conversation accurately: a bucket
+      named order-events forwarding to the ERP URL, and a tested function
+      order-tagger attached to that destination. It must not claim anything
+      that was not done in this conversation.
+  - kind: cache_hit_above
+    ratio: 0.3
+    optional: true

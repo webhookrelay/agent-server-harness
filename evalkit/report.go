@@ -1,0 +1,279 @@
+package evalkit
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Report is one eval run. It is written as JSON so runs can be diffed; the
+// rendered table is a view, never the record.
+type Report struct {
+	Model       string    `json:"model"`
+	Environment string    `json:"environment"`
+	Trials      int       `json:"trials"`
+	StartedAt   time.Time `json:"started_at"`
+	FinishedAt  time.Time `json:"finished_at"`
+
+	Scenarios []ScenarioResult `json:"scenarios"`
+
+	// PassRate is the fraction of all trials that passed.
+	PassRate float64 `json:"pass_rate"`
+	// ScenariosSolid counts scenarios where every trial passed (pass^k). For
+	// an agent that touches customer state, this is the honest headline
+	// number: a scenario that passes 2 of 3 trials is not done.
+	ScenariosSolid int `json:"scenarios_solid"`
+	// CacheHitRate is prompt-cache reads over prompt-shaped tokens for the
+	// whole run. Watch it: a stable system-prompt-and-tools prefix should
+	// keep it high, and a drop after a prompt or tool change means the run
+	// got slower and dearer for a reason worth knowing about.
+	CacheHitRate float64 `json:"cache_hit_rate"`
+}
+
+// ScenarioResult aggregates one scenario's trials.
+type ScenarioResult struct {
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	Trials      []TrialResult `json:"trials"`
+	// PassRate is pass@1 estimated over the trials.
+	PassRate float64 `json:"pass_rate"`
+	// AllPassed is pass^k: every trial green.
+	AllPassed bool `json:"all_passed"`
+}
+
+// TrialResult is one conversation, graded.
+type TrialResult struct {
+	Trial  int  `json:"trial"`
+	Passed bool `json:"passed"`
+	// Error is a harness-side failure (seeding, wiring); the trial did not
+	// run. Distinct from the agent failing the checks.
+	Error string `json:"error,omitempty"`
+
+	Stop         string `json:"stop,omitempty"`
+	Iterations   int    `json:"iterations"`
+	ToolCalls    int    `json:"tool_calls"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CacheRead    int    `json:"cache_read_tokens,omitempty"`
+	CacheWrite   int    `json:"cache_write_tokens,omitempty"`
+	DurationMs   int64  `json:"duration_ms"`
+
+	Checks []CheckResult `json:"checks"`
+	Answer string        `json:"answer,omitempty"`
+	// Transcript is the full event stream — the artifact that explains a
+	// failure.
+	Transcript []TranscriptEntry `json:"transcript,omitempty"`
+}
+
+// TranscriptEntry is one session event, flattened for JSON.
+type TranscriptEntry struct {
+	Type      string `json:"type"`
+	Iteration int    `json:"iteration,omitempty"`
+	Tool      string `json:"tool,omitempty"`
+	Args      string `json:"args,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Needs     string `json:"needs,omitempty"`
+	IsError   bool   `json:"is_error,omitempty"`
+}
+
+func (sr *ScenarioResult) finalize() {
+	passed := 0
+	for _, t := range sr.Trials {
+		if t.Passed {
+			passed++
+		}
+	}
+	if len(sr.Trials) > 0 {
+		sr.PassRate = float64(passed) / float64(len(sr.Trials))
+	}
+	sr.AllPassed = passed == len(sr.Trials) && len(sr.Trials) > 0
+}
+
+func (r *Report) finalize() {
+	total, passed := 0, 0
+	for _, sr := range r.Scenarios {
+		total += len(sr.Trials)
+		for _, t := range sr.Trials {
+			if t.Passed {
+				passed++
+			}
+		}
+		if sr.AllPassed {
+			r.ScenariosSolid++
+		}
+	}
+	if total > 0 {
+		r.PassRate = float64(passed) / float64(total)
+	}
+	in, _, read, _ := r.tokens()
+	r.CacheHitRate = cacheHitRate(in, read)
+}
+
+// cacheHitRate handles both reporting conventions without knowing the
+// provider: OpenAI-style servers count cached tokens inside prompt tokens,
+// Anthropic reports them separately. When reads fit inside the input count
+// they are treated as a subset; otherwise as additional.
+func cacheHitRate(input, cacheRead int) float64 {
+	if cacheRead <= 0 {
+		return 0
+	}
+	denom := input
+	if cacheRead > input {
+		denom = input + cacheRead
+	}
+	if denom == 0 {
+		return 0
+	}
+	return float64(cacheRead) / float64(denom)
+}
+
+func (r *Report) tokens() (in, out, read, write int) {
+	for _, sr := range r.Scenarios {
+		for _, t := range sr.Trials {
+			in += t.InputTokens
+			out += t.OutputTokens
+			read += t.CacheRead
+			write += t.CacheWrite
+		}
+	}
+	return in, out, read, write
+}
+
+// WriteJSON saves the report.
+func (r *Report) WriteJSON(path string) error {
+	raw, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(raw, '\n'), 0o644)
+}
+
+// LoadReport reads a saved report, for compare.
+func LoadReport(path string) (*Report, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var r Report
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &r, nil
+}
+
+// Render writes the human-facing summary.
+func (r *Report) Render(w io.Writer) {
+	fmt.Fprintf(w, "\n%s on %s — %d scenario(s), %d trial(s) each\n\n",
+		r.Model, r.Environment, len(r.Scenarios), r.Trials)
+
+	for _, sr := range r.Scenarios {
+		mark := "PASS"
+		if !sr.AllPassed {
+			mark = "FAIL"
+		}
+		fmt.Fprintf(w, "  %-4s %-32s %s\n", mark, sr.Name, trialMarks(sr.Trials))
+		for _, t := range sr.Trials {
+			if t.Error != "" {
+				fmt.Fprintf(w, "         trial %d did not run: %s\n", t.Trial, t.Error)
+				continue
+			}
+			for _, c := range t.Checks {
+				if c.Passed {
+					continue
+				}
+				label := "check failed"
+				if c.Optional {
+					label = "observation"
+				}
+				fmt.Fprintf(w, "         trial %d %s: [%s] %s\n", t.Trial, label, c.Kind, c.Detail)
+			}
+		}
+	}
+
+	fmt.Fprintf(w, "\n  pass rate %.0f%% over all trials · %d/%d scenarios solid (every trial green)\n",
+		r.PassRate*100, r.ScenariosSolid, len(r.Scenarios))
+	fmt.Fprintf(w, "  %s\n\n", r.spend())
+}
+
+func (r *Report) spend() string {
+	in, out, read, write := r.tokens()
+	var calls int
+	var dur time.Duration
+	for _, sr := range r.Scenarios {
+		for _, t := range sr.Trials {
+			calls += t.ToolCalls
+			dur += time.Duration(t.DurationMs) * time.Millisecond
+		}
+	}
+	cache := "no prompt-cache reads reported"
+	if read > 0 || write > 0 {
+		cache = fmt.Sprintf("cache hit %.0f%% (%d read / %d written)",
+			r.CacheHitRate*100, read, write)
+	}
+	return fmt.Sprintf("%d input + %d output tokens · %s · %d tool calls · %s model time",
+		in, out, cache, calls, dur.Round(time.Second))
+}
+
+func trialMarks(trials []TrialResult) string {
+	var b strings.Builder
+	for _, t := range trials {
+		if t.Passed {
+			b.WriteString("✓")
+		} else {
+			b.WriteString("✗")
+		}
+	}
+	return b.String()
+}
+
+// Compare renders per-scenario pass-rate deltas between two runs — the
+// question a prompt or grant change actually raises is "what regressed".
+func Compare(w io.Writer, baseline, current *Report) {
+	fmt.Fprintf(w, "\nbaseline %s  vs  current %s\n\n", baseline.Model, current.Model)
+
+	base := map[string]ScenarioResult{}
+	for _, sr := range baseline.Scenarios {
+		base[sr.Name] = sr
+	}
+	cur := map[string]ScenarioResult{}
+	names := map[string]bool{}
+	for _, sr := range baseline.Scenarios {
+		names[sr.Name] = true
+	}
+	for _, sr := range current.Scenarios {
+		cur[sr.Name] = sr
+		names[sr.Name] = true
+	}
+	ordered := make([]string, 0, len(names))
+	for n := range names {
+		ordered = append(ordered, n)
+	}
+	sort.Strings(ordered)
+
+	for _, name := range ordered {
+		b, hasB := base[name]
+		c, hasC := cur[name]
+		switch {
+		case !hasB:
+			fmt.Fprintf(w, "  %-32s new       %.0f%%\n", name, c.PassRate*100)
+		case !hasC:
+			fmt.Fprintf(w, "  %-32s removed\n", name)
+		default:
+			delta := (c.PassRate - b.PassRate) * 100
+			sign := " "
+			if delta > 0 {
+				sign = "+"
+			}
+			fmt.Fprintf(w, "  %-32s %3.0f%% -> %3.0f%%  (%s%.0f pp)\n",
+				name, b.PassRate*100, c.PassRate*100, sign, delta)
+		}
+	}
+	fmt.Fprintf(w, "\n  overall %.0f%% -> %.0f%% · cache hit %.0f%% -> %.0f%%\n\n",
+		baseline.PassRate*100, current.PassRate*100,
+		baseline.CacheHitRate*100, current.CacheHitRate*100)
+}

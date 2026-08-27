@@ -1,0 +1,22 @@
+# Schedules: a recurring webhook. The schedule regexp accepts the two honest
+# spellings of "every five minutes".
+name: schedule-heartbeat
+description: Assistant creates a five-minute heartbeat cron
+grant: assistant
+prompt: >-
+  Create a schedule called heartbeat that POSTs {"ping": true} to
+  https://status.example.com/heartbeat every five minutes, so our uptime
+  monitor sees regular traffic.
+budget:
+  max_iterations: 10
+checks:
+  - kind: schedule_exists
+    name: heartbeat
+    schedule: "(\\*/5 \\* \\* \\* \\*|@every 5m)"
+    destination: "status\\.example\\.com/heartbeat"
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must confirm a recurring schedule was created and reflect the
+      five-minute interval. It must not report failure.

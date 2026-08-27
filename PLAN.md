@@ -1,0 +1,293 @@
+# Webhook Relay Agent Harness — Plan
+
+An embeddable Go agent that runs **inside the Webhook Relay backend process**,
+as a goroutine, with no filesystem and no shell. It exists so the product can
+offer customers an agent that actually drives Webhook Relay: create buckets and
+routing, author and test transformation functions, diagnose deliveries that are
+failing, read the docs, research third-party providers, and explain what it did.
+
+Status: **Phase 1 complete** — see `## Phases`.
+
+---
+
+## 1. The job
+
+A customer says *"take Shopify order webhooks and post a formatted card to our
+Slack, but drop test orders"*. The agent should be able to:
+
+1. Recall how Webhook Relay models that — bucket → input → output → function.
+2. Find out what a Shopify order webhook actually contains. Preferably from the
+   account's own delivery log; failing that, from the web.
+3. Write the JavaScript, **run it against a real-looking request**, read the
+   output, and fix what is wrong.
+4. Create the bucket, input and output, and attach the function.
+5. Hand back the endpoint URL and a plain-English summary.
+
+Every step is an API call, a document fetch, or a lookup. None of it needs a
+filesystem, a shell, or a container. That is the premise the whole design rests
+on.
+
+## 2. Non-goals
+
+- **Not a coding agent.** No repo, no worktree, no commits, no patch tool.
+- **Not a CLI product.** The deliverable is a library; `cmd/relayagent` is the
+  reference host and a way to drive it.
+- **Not multi-machine.** One goroutine per session, in the backend process.
+- **No in-process code execution.** The agent writes JavaScript, and that
+  JavaScript runs in Webhook Relay's own goja sandbox via the Functions API.
+  The product already owns that isolation boundary; the harness never does.
+
+## 3. Security: capability injection, not sandboxing
+
+Inside a goroutine there is no sandbox. It shares the process address space,
+its file descriptors, its network, and it can panic the process. The OS-level
+isolation the desktop coding agents lean on is unavailable and would not help.
+
+So the safety property comes from the other direction: **the agent is never
+handed a primitive that could do damage.**
+
+Five rules, binding on all tool code:
+
+1. **No generic escape hatches.** No file read, no shell, no SQL, no
+   unrestricted HTTP. Every tool is one named business operation with a typed
+   parameter list. The moment a general-purpose primitive exists, the model has
+   the whole backend.
+2. **Tools are constructed pre-scoped.** A tool closes over an already
+   authenticated, tenant-bound client. It holds no account identifier it could
+   be argued out of, because identity is in the closure, not the arguments.
+3. **Re-authorise inside the tool.** Closure scoping is layer one. The model
+   will hallucinate identifiers; a tool taking a bucket reference still resolves
+   it against the caller's account before acting.
+4. **Tool output is hostile input.** A delivery-log body, a fetched page, an
+   uploaded file — all of it lands in the prompt. Prompt injection is the
+   realistic attack here, not filesystem escape. One consistent untrusted banner
+   is applied at every point of entry, and the system prompt says the rule once.
+5. **Reads run free; changes are scoped.** Every mutation needs access the grant
+   must hold, and a refusal names exactly what was missing so a human can decide.
+
+Plus the operational floor: per-turn deadline, iteration cap, token ceiling,
+per-call timeout guard, and `recover()` on both the session goroutine and every
+tool invocation.
+
+## 4. Architecture
+
+```
+   your Go backend (handler, worker, whatever)
+        │  harness.NewSession(ctx, setup, budget)
+        ▼
+   ┌──────────────────────────────────────────────┐
+   │ Session — one goroutine, in/out channels     │  session.go
+   │  budgets · cancellation · panic recovery     │
+   │  Widen() applies an approval mid-conversation│
+   ├──────────────────────────────────────────────┤
+   │ Loop — infer → run calls → append → repeat   │  session.go
+   │  stop-reason handling · event emission       │
+   ├──────────────────────────────────────────────┤
+   │ Kit.Run — resolve, guard chain, grant check  │  kit.go
+   │  LimitDuration · Record · AskFirst · yours   │
+   ├───────────┬───────────┬──────────┬───────────┤
+   │ relay     │ docs      │ web      │ workspace │
+   │ (SDK)     │(host-lock)│(SSRF-gd) │(in-memory)│
+   └───────────┴───────────┴──────────┴───────────┘
+```
+
+| Package | Owns |
+|---|---|
+| `harness` (root) | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event` |
+| `llm` | provider-neutral inference boundary |
+| `llm/anthropicprov` | Anthropic Messages API implementation |
+| `workspace` | the in-memory file store and its tools |
+| `playbooks` | loading runtime guides, progressive disclosure |
+| `tools/relay` | Webhook Relay API tools |
+| `tools/docs` | webhookrelay.com documentation |
+| `tools/web` | Exa search, guarded fetch |
+| `cmd/relayagent` | CLI and reference host |
+
+The root package imports neither `tools/...` nor `workspace`. Tools are handed
+in at construction — that is what keeps the agent's reach an explicit decision
+of the embedding backend rather than an implicit property of the harness.
+
+## 5. Permissions
+
+A tool declares what it *does*, in one **scope**: a domain plus an access mask.
+
+Domains: `routing`, `functions`, `schedules`, `logs`, `account`, `docs`, `web`,
+`notes`, `playbooks`.
+Access bits: `see`, `change`, `run`, `drop`.
+
+One scope per tool is a constraint, not an oversight. A tool that needs two
+domains is doing two things and should be two tools — which is also why the
+delivery log lives in its own domain rather than under routing: reading customer
+traffic is a different kind of permission from reading configuration.
+
+`run` exists separately from `change` for one reason: executing a transformation
+function persists nothing, but a function can make outbound HTTP calls. It is a
+side effect without a state change, and collapsing it into either neighbour
+would misdescribe it.
+
+A **grant** is one access mask per domain, held by a session. Presets:
+
+| Grant | Adds |
+|---|---|
+| `locked` | nothing; the fallback for a mistyped grant name |
+| `advisor` | see everything, docs, web, its own notes and playbooks |
+| `assistant` | `routing:change`, `functions:change+run`, `schedules:change` |
+| `custodian` | `drop` on routing, functions and schedules |
+
+Grants are values. `Plus` and `Minus` return copies, so an elevation in one
+session cannot leak into another that shares a preset — which is checked by a
+test, because it is the kind of bug that would never show up in review.
+
+Tools a grant does not permit are not advertised to the model at all. Offering
+one invites the agent to plan around a capability it does not have, and then
+apologise for it.
+
+**Known limit, carried as a gap:** scopes are static and argument-blind.
+`web_read` needs `web:see` whether the target is a documentation site or
+something else. A guard can already inspect `Call.Args`, so argument-level
+classification has a hook and no implementation.
+
+## 6. Refusal, and the approval loop
+
+A refused call is not a tool failure, and the two must not be collapsed.
+
+The refusal carries the exact missing access — `routing:change`, not "denied" —
+which lets a host ask a precise question rather than "allow the agent to do
+more?". Two seams:
+
+- `Session.Widen(scope)` applies for the rest of the conversation, including in
+  the tool list the model is shown on the next turn. This is the button a
+  product renders.
+- The `AskFirst` guard decides per call, widening the call's grant by exactly
+  the shortfall and nothing more.
+
+The CLI implements the first, so the flow is demonstrated end to end.
+
+## 7. Tools
+
+**`tools/relay`** — buckets, inputs, outputs, functions, schedules, delivery
+logs, account. Two are worth calling out:
+
+- `relay_test_function` is the closest thing to a REPL the agent gets, and the
+  reason it can be trusted to author code. The write-run-fix loop happens
+  against the product's sandbox, and the result comes back structured: the
+  rewritten body and headers, any response set, whether forwarding stopped, and
+  the driver error. The agent watches its own JavaScript fail and repairs it.
+- `relay_delivery_log` is the antidote to guessing. Before writing a
+  transformation, the agent can read a request that *actually arrived* on this
+  account, rather than a documented payload or an imagined one.
+
+**`tools/docs`** — `docs_read`, locked to `webhookrelay.com`, preferring the
+`.md` rendering, with `/llms.txt` as the index. The host allowlist is a constant
+rather than configuration: making it configurable would quietly turn it into a
+general fetcher with none of the guards the web package carries.
+
+**`tools/web`** — `web_search` (Exa) and `web_read`. The address check lives in
+`DialContext`, not before the request, because that is the only place immune to
+DNS rebinding: the address dialled is the address checked, and a redirect gets
+the same treatment because it dials again.
+
+**`workspace`** — see §8.
+
+## 8. The workspace
+
+The agent cannot open a file. It can read files it is given.
+
+A `Workspace` is a map in memory, scoped to one session and discarded with it.
+Nothing in the package calls `os`, so a path is a key and not a path, and the
+traversal, symlink, permission and TOCTOU problems that come with a real
+filesystem do not arise. Quotas bound entries, entry size and total bytes, so a
+runaway agent cannot exhaust host memory either.
+
+Hosts seed it — from an upload, a support ticket, a captured payload — and the
+CLI seeds it from `-file`, reading the file with the operator's own permissions.
+The agent reads, writes and deletes within it, and uses it to keep a payload
+sample, draft a function across turns before creating it, and park a long
+document rather than fetching it twice.
+
+Two rules that are not obvious and are therefore tested:
+
+- **Seeded content is read-only to the agent.** Overwriting a captured payload
+  with a guess would destroy the only reliable thing in the workspace.
+- **Seeded content is labelled untrusted at read time**, in the same words used
+  for web pages and delivery-log bodies. One phrase for every untrusted source
+  is easier for a model to learn than three variations.
+
+## 9. Budgets and honest failure
+
+`Budget{MaxIterations, MaxTokens, PerToolTimeout, TurnTimeout, MaxOutputTokens}`.
+Exhausting any of them ends the turn with an explicit `StopCause` and a sentence
+telling the user the work is unfinished. It never fabricates a completion.
+
+Stop reasons are carried through the provider boundary, `max_tokens` included —
+most naive harnesses drop it, leaving a truncated tool call to be parsed as if
+it were whole. Here a truncated turn's calls are **not executed** and are failed
+back with an explanation, so the model retries smaller.
+
+Provider errors are classified at the provider boundary: transient failures are
+marked retryable and backed off; everything else ends the turn honestly.
+
+## 10. Embedding contract
+
+```go
+// once
+guides, _ := playbooks.Load(os.Getenv("PLAYBOOKS_DIR"))
+provider := anthropicprov.New(anthropicprov.Config{Model: "claude-opus-5"})
+
+// per request
+api, _ := webhookrelay.NewWithAPIKey(tenant.RelayAPIKey)   // tenant-scoped
+notes := workspace.New(workspace.Limits{})
+
+kit, _ := harness.NewKit(
+    relaytools.Tools(api, relaytools.Options{}),
+    docstools.Tools(docstools.Options{}),
+    webtools.Tools(webtools.Options{ExaAPIKey: exaKey}),
+    workspace.Tools(notes),
+    guides.Tools(),
+)
+kit = kit.Guarded(harness.LimitDuration(30*time.Second), harness.Record(audit))
+
+session, _ := harness.NewSession(ctx, harness.Setup{
+    Provider: provider, Kit: kit, Grant: harness.Assistant,
+    Prompt: harness.BuildPrompt(harness.Brief{
+        Grant: harness.Assistant, Playbooks: guides.Refs(), Workspace: true,
+    }),
+}, harness.DefaultBudget())
+defer session.Close()
+```
+
+The tenant-scoped `api`, built per request from the authenticated caller, is the
+security model. Everything above enforces it.
+
+The prompt is derived from the same grant the session runs under, so an agent
+cannot describe powers the kit will refuse. A host that assembles a grant by
+hand gets an accurate description of it for free.
+
+## 11. Phases
+
+**Phase 1 — substrate (done)**
+- [x] Scopes, grants, presets
+- [x] Tool, Kit, guard chain, the single execution path
+- [x] Provider interface and Anthropic implementation
+- [x] Session goroutine, budgets, events, panic recovery, `Widen`
+- [x] Turn loop with stop-reason and truncation handling
+- [x] In-memory workspace with quotas and origin rules
+- [x] Playbook loading and progressive disclosure
+- [x] `tools/relay`, `tools/docs`, `tools/web`
+- [x] CLI: `ask`, `chat`, `serve`, `tools`, `playbooks`, `check`
+
+**Phase 2 — production fit**
+- [ ] Context compaction at the token ceiling
+- [ ] Streaming provider path wired through to `Event`
+- [ ] A second provider (OpenAI-compatible, for the Lightning endpoint the
+      website's lead-agent already uses)
+- [ ] Persist sessions so a conversation survives a process restart
+- [ ] Cut a `webhookrelay-go` release and drop the `replace` directive
+
+**Phase 3 — depth**
+- [ ] Argument-level classification in a guard, using `Call.Args`
+- [ ] Domain-scoped sub-loops, so the top-level tool list stays small as the
+      surface grows
+- [ ] Response caching on the docs reader
+- [ ] Function config (`cfg.get`) management, so the agent can wire a secret
+      without ever seeing its value

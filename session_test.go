@@ -1,0 +1,456 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
+)
+
+// fakeProvider replays a scripted sequence of turns. The loop's behaviour is
+// what these tests assert; the model is a seam, so it is faked rather than
+// called.
+type fakeProvider struct {
+	mu    sync.Mutex
+	turns []*llm.Response
+	err   error
+	calls int
+	// seen records the request of every call, so a test can assert on what the
+	// loop actually sent back.
+	seen []llm.Request
+}
+
+func (f *fakeProvider) Name() string { return "fake" }
+
+func (f *fakeProvider) Infer(_ context.Context, req llm.Request) (*llm.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = append(f.seen, req)
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	if len(f.turns) == 0 {
+		return &llm.Response{
+			Message:    llm.Message{Role: llm.RoleAssistant, Text: "done"},
+			StopReason: llm.StopEndTurn,
+		}, nil
+	}
+	turn := f.turns[0]
+	f.turns = f.turns[1:]
+	return turn, nil
+}
+
+func textTurn(s string) *llm.Response {
+	return &llm.Response{
+		Message:    llm.Message{Role: llm.RoleAssistant, Text: s},
+		StopReason: llm.StopEndTurn,
+		Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+	}
+}
+
+func toolTurn(id, name, rawArgs string) *llm.Response {
+	return &llm.Response{
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			ToolCalls: []llm.ToolCall{
+				{ID: id, Name: name, Input: json.RawMessage(rawArgs)},
+			},
+		},
+		StopReason: llm.StopToolUse,
+		Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+	}
+}
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func runTurn(t *testing.T, setup Setup, budget Budget, prompt string) []Event {
+	t.Helper()
+	if setup.Logger == nil {
+		setup.Logger = quietLogger()
+	}
+	if setup.Prompt == "" {
+		setup.Prompt = "you are a test agent"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := NewSession(ctx, setup, budget)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	if err := sess.Send(prompt); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var events []Event
+	for ev := range sess.Events() {
+		events = append(events, ev)
+		if ev.Type == EventDone {
+			break
+		}
+	}
+	return events
+}
+
+func lastEvent(events []Event) Event {
+	if len(events) == 0 {
+		return Event{}
+	}
+	return events[len(events)-1]
+}
+
+func TestSessionCompletesASimpleTurn(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{textTurn("hello")}}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, DefaultBudget(), "hi")
+
+	done := lastEvent(events)
+	if done.Type != EventDone || done.Reason != StopCauseComplete {
+		t.Fatalf("expected a clean finish, got %+v", done)
+	}
+	if !hasText(events, "hello") {
+		t.Error("assistant text was not emitted")
+	}
+}
+
+func TestSessionRunsToolsAndFeedsResultsBack(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{
+		toolTurn("call-1", "reader", `{}`),
+		textTurn("the answer"),
+	}}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, DefaultBudget(), "look something up")
+
+	if !hasType(events, EventToolCall) || !hasType(events, EventToolResult) {
+		t.Fatalf("expected tool call and result events, got %v", types(events))
+	}
+
+	// The second request must carry the tool result, in one user message.
+	if len(prov.seen) < 2 {
+		t.Fatalf("expected two inference calls, got %d", len(prov.seen))
+	}
+	second := prov.seen[1]
+	last := second.Messages[len(second.Messages)-1]
+	if last.Role != llm.RoleUser || len(last.ToolResults) != 1 {
+		t.Fatalf("tool result was not returned as a single user message: %+v", last)
+	}
+	if last.ToolResults[0].CallID != "call-1" {
+		t.Errorf("tool result lost its call id: %+v", last.ToolResults[0])
+	}
+}
+
+// A denied call must be visible to the user as a denial, not buried as a
+// generic tool error — the agent asked for something it may not do.
+func TestSessionSurfacesRefusalAsItsOwnEvent(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{
+		toolTurn("call-1", "writer", `{}`),
+		textTurn("I could not do that"),
+	}}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader, writer), Grant: Advisor,
+	}, DefaultBudget(), "change something")
+
+	var refusal Event
+	for _, ev := range events {
+		if ev.Type == EventRefused {
+			refusal = ev
+		}
+	}
+	if refusal.Type != EventRefused {
+		t.Fatalf("expected a refused event, got %v", types(events))
+	}
+	// The host needs the exact missing access to offer a precise approval.
+	if refusal.Needs != "routing:change" {
+		t.Errorf("refusal event should carry the missing scope, got %q", refusal.Needs)
+	}
+}
+
+// A refusal must be recoverable within the same session: the host approves,
+// widens the grant, and the next turn sees the tool.
+func TestWidenMakesARefusedToolAvailable(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{
+		toolTurn("call-1", "writer", `{}`),
+		textTurn("blocked"),
+		toolTurn("call-2", "writer", `{}`),
+		textTurn("done"),
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := NewSession(ctx, Setup{
+		Provider: prov, Kit: mustKit(t, reader, writer), Grant: Advisor,
+		Prompt: "test", Logger: quietLogger(),
+	}, DefaultBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	drainTurn := func() []Event {
+		var events []Event
+		for ev := range sess.Events() {
+			events = append(events, ev)
+			if ev.Type == EventDone {
+				return events
+			}
+		}
+		return events
+	}
+
+	if err := sess.Send("change something"); err != nil {
+		t.Fatal(err)
+	}
+	if first := drainTurn(); !hasType(first, EventRefused) {
+		t.Fatal("first turn should have been refused")
+	}
+
+	if err := sess.Widen(Need(DomainRouting, Change)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sess.Send("try again"); err != nil {
+		t.Fatal(err)
+	}
+	second := drainTurn()
+	if hasType(second, EventRefused) {
+		t.Fatal("the widened grant was not applied")
+	}
+	if !hasType(second, EventToolResult) {
+		t.Fatalf("expected the tool to run, got %v", types(second))
+	}
+
+	// The model must also be shown the tool it can now use.
+	lastRequest := prov.seen[len(prov.seen)-1]
+	if !advertises(lastRequest, "writer") {
+		t.Error("the newly permitted tool was not advertised after widening")
+	}
+}
+
+func advertises(req llm.Request, name string) bool {
+	for _, def := range req.Tools {
+		if def.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Running out of steps must end the turn honestly rather than silently.
+func TestSessionStopsAtIterationBudget(t *testing.T) {
+	turns := make([]*llm.Response, 0, 10)
+	for i := 0; i < 10; i++ {
+		turns = append(turns, toolTurn("call", "reader", `{}`))
+	}
+	prov := &fakeProvider{turns: turns}
+
+	budget := DefaultBudget()
+	budget.MaxIterations = 3
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, budget, "loop forever")
+
+	done := lastEvent(events)
+	if done.Reason != StopCauseMaxIter {
+		t.Fatalf("expected the iteration budget to stop the turn, got %q", done.Reason)
+	}
+	if prov.calls > budget.MaxIterations {
+		t.Errorf("loop ran %d inferences past a budget of %d", prov.calls, budget.MaxIterations)
+	}
+	if !hasTextContaining(events, "step limit") {
+		t.Error("the user was not told the turn was cut short")
+	}
+}
+
+func TestSessionStopsAtTokenBudget(t *testing.T) {
+	turns := make([]*llm.Response, 0, 10)
+	for i := 0; i < 10; i++ {
+		turns = append(turns, toolTurn("call", "reader", `{}`))
+	}
+	prov := &fakeProvider{turns: turns}
+
+	budget := DefaultBudget()
+	budget.MaxTokens = 20 // two turns of the fake's 15-token spend
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, budget, "spend it all")
+
+	if lastEvent(events).Reason != StopCauseTokenBudget {
+		t.Fatalf("expected the token budget to stop the turn, got %q", lastEvent(events).Reason)
+	}
+}
+
+// A turn cut off at the output limit may carry a half-written tool call.
+// Executing it would act on arguments the model never finished choosing.
+func TestTruncatedTurnDoesNotExecuteItsToolCalls(t *testing.T) {
+	var ran bool
+	watched := Tool{
+		Name: "reader", Purpose: "reads", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			ran = true
+			return Say("ran"), nil
+		},
+	}
+	truncated := toolTurn("call-1", "reader", `{"ref":"acme-pro`)
+	truncated.StopReason = llm.StopMaxTokens
+
+	prov := &fakeProvider{turns: []*llm.Response{truncated, textTurn("recovered")}}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, watched), Grant: Advisor,
+	}, DefaultBudget(), "do a big thing")
+
+	if ran {
+		t.Fatal("a tool call from a truncated turn was executed")
+	}
+	if lastEvent(events).Reason != StopCauseComplete {
+		t.Fatalf("the loop should recover from truncation, got %q", lastEvent(events).Reason)
+	}
+	// The model must be told why, so it can retry smaller.
+	if len(prov.seen) < 2 {
+		t.Fatal("expected a follow-up inference after truncation")
+	}
+	last := prov.seen[1].Messages[len(prov.seen[1].Messages)-1]
+	if len(last.ToolResults) != 1 || !last.ToolResults[0].IsError {
+		t.Fatalf("truncated call was not failed back to the model: %+v", last)
+	}
+}
+
+func TestSessionReportsProviderFailure(t *testing.T) {
+	prov := &fakeProvider{err: context.DeadlineExceeded}
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, DefaultBudget(), "hi")
+
+	if lastEvent(events).Reason == StopCauseComplete {
+		t.Fatal("a provider failure must not report a complete turn")
+	}
+}
+
+// Only tools the session's policy grants may be advertised to the model.
+func TestSessionAdvertisesOnlyPermittedTools(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{textTurn("ok")}}
+	runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader, writer), Grant: Advisor,
+	}, DefaultBudget(), "hi")
+
+	if len(prov.seen) == 0 {
+		t.Fatal("no inference call recorded")
+	}
+	if advertises(prov.seen[0], "writer") {
+		t.Fatal("a tool the grant forbids was advertised to the model")
+	}
+}
+
+func TestNewSessionRequiresCollaborators(t *testing.T) {
+	ctx := context.Background()
+	if _, err := NewSession(ctx, Setup{Kit: mustKit(t), Prompt: "x"}, Budget{}); err != ErrNoProvider {
+		t.Errorf("expected ErrNoProvider, got %v", err)
+	}
+	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Prompt: "x"}, Budget{}); err != ErrNoKit {
+		t.Errorf("expected ErrNoKit, got %v", err)
+	}
+	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Kit: mustKit(t)}, Budget{}); err != ErrNoPrompt {
+		t.Errorf("expected ErrNoPrompt, got %v", err)
+	}
+}
+
+func hasType(events []Event, typ EventType) bool {
+	for _, ev := range events {
+		if ev.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func hasText(events []Event, want string) bool {
+	for _, ev := range events {
+		if ev.Type == EventText && ev.Text == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTextContaining(events []Event, want string) bool {
+	for _, ev := range events {
+		if ev.Type == EventText && strings.Contains(ev.Text, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func types(events []Event) []EventType {
+	out := make([]EventType, 0, len(events))
+	for _, ev := range events {
+		out = append(out, ev.Type)
+	}
+	return out
+}
+
+// A resumed session must show the model the seeded history: that is the whole
+// point of a session store, and losing it silently would look like amnesia.
+func TestSeededHistoryReachesTheProvider(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{textTurn("welcome back")}}
+	prior := []llm.Message{
+		{Role: llm.RoleUser, Text: "earlier question"},
+		{Role: llm.RoleAssistant, Text: "earlier answer"},
+	}
+	runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor, History: prior,
+	}, DefaultBudget(), "and now?")
+
+	req := prov.seen[0]
+	if len(req.Messages) != 3 {
+		t.Fatalf("expected seeded history plus the new message, got %d messages", len(req.Messages))
+	}
+	if req.Messages[0].Text != "earlier question" || req.Messages[1].Text != "earlier answer" {
+		t.Fatalf("seeded history was reordered or lost: %+v", req.Messages)
+	}
+}
+
+// OnTurn is the persistence seam: it must see the complete history including
+// this turn's exchange, and the honest stop cause.
+func TestOnTurnReceivesTheFullHistory(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{
+		toolTurn("call-1", "reader", `{}`),
+		textTurn("all done"),
+	}}
+	var gotHistory []llm.Message
+	var gotCause StopCause
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+		OnTurn: func(history []llm.Message, cause StopCause, totals UsageTotals) {
+			gotHistory, gotCause = history, cause
+		},
+	}, DefaultBudget(), "look it up")
+
+	if lastEvent(events).Reason != StopCauseComplete {
+		t.Fatalf("turn did not complete: %+v", lastEvent(events))
+	}
+	if gotCause != StopCauseComplete {
+		t.Fatalf("OnTurn saw cause %q", gotCause)
+	}
+	// user + assistant(tool call) + user(tool result) + assistant(text)
+	if len(gotHistory) != 4 {
+		t.Fatalf("OnTurn got a partial history: %d messages", len(gotHistory))
+	}
+	if gotHistory[3].Text != "all done" {
+		t.Fatalf("the final assistant message is missing: %+v", gotHistory[3])
+	}
+}
