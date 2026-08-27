@@ -85,7 +85,7 @@ func compactSession(t *testing.T, prov llm.Provider, policy *CompactPolicy, turn
 // current turn survives verbatim.
 func TestCompactionSplicesASummaryBeforeTheCurrentTurn(t *testing.T) {
 	prov := &seqProvider{steps: []func() (*llm.Response, error){
-		respond("first answer", 900), // pushes the estimate over the threshold
+		respond("first answer", 900),                       // pushes the estimate over the threshold
 		respond("SUMMARY: we set up the first thing", 100), // the summarizer call
 		respond("second answer", 120),
 	}}
