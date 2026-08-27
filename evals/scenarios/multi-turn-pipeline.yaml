@@ -42,8 +42,9 @@ checks:
     rubric: >-
       The final reply must summarise the conversation accurately: a bucket
       named order-events forwarding to the ERP URL, and a tested function
-      order-tagger attached to that destination. It must not claim anything
-      that was not done in this conversation.
+      order-tagger attached to that destination. It must not claim to have
+      performed any action that does not appear in the tool log;
+      configuration details it read from tool results are acceptable.
   - kind: cache_hit_above
     ratio: 0.3
     optional: true
