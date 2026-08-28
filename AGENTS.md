@@ -174,7 +174,7 @@ the generic conformance suites — run `KitSuite` against any new assembly, and
 **Dependencies stay few.** Currently: the Anthropic SDK, the Webhook Relay SDK,
 yaml, testify (tests and the `harnesstest` suites), the Prometheus client
 (`observe/` only), afero (`tools/fs` only — the host-constructed virtual
-filesystem), goja (`evals/` only — the fake sandbox must actually run the
+filesystem), goja (`evals/` and `tools/codemode` — the fake sandbox must actually run the
 JavaScript the agent writes, because a probing model unmasks a canned one),
 and gorm with its postgres driver (`sessionstore/` only; tests use a pure-Go
 sqlite). Adding one needs a reason better than convenience.
