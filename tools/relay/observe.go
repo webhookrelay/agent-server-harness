@@ -29,9 +29,7 @@ func accountInfo(api *webhookrelay.API) harness.Tool {
 		Params: harness.NoParams(),
 		Needs:  see(harness.DomainAccount),
 		Invoke: func(ctx context.Context, _ json.RawMessage) (harness.Output, error) {
-			info, err := await(ctx, func() (*webhookrelay.UserInfo, error) {
-				return api.UserInfo()
-			})
+			info, err := api.WithContext(ctx).UserInfo()
 			if err != nil {
 				return failed("read account details", err), nil
 			}
@@ -109,9 +107,7 @@ func deliveryLog(api *webhookrelay.API) harness.Tool {
 				opts.From = &from
 			}
 
-			resp, err := await(ctx, func() (*webhookrelay.WebhookLogsResponse, error) {
-				return api.ListWebhookLogs(opts)
-			})
+			resp, err := api.WithContext(ctx).ListWebhookLogs(opts)
 			if err != nil {
 				return failed("read the delivery log", err), nil
 			}

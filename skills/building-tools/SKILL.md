@@ -233,17 +233,15 @@ exists, the grant decides whether this session may use it.
 
 ## 8. Context and the SDK
 
-`webhookrelay-go` methods take no context. Wrap them so a cancelled turn returns
-promptly:
+Bind every SDK call to the tool's context, so a cancelled turn aborts the
+request itself — its rate-limiter wait, retry backoff and the HTTP call:
 
 ```go
-bucket, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-    return api.GetBucket(a.Ref)
-})
+bucket, err := api.WithContext(ctx).GetBucket(a.Ref)
 ```
 
-`await` and `awaitErr` are in `tools/relay/client.go`, with the
-`TODO(sdk-context)` explaining why they exist.
+A bare `api.GetBucket(...)` still works but ignores cancellation until the
+client timeout; there is no reason to ever write it in a tool.
 
 ## Checklist before you open the PR
 
@@ -255,7 +253,7 @@ bucket, err := await(ctx, func() (*webhookrelay.Bucket, error) {
 - [ ] Failures return `Problem` with a nil error and say what to do next.
 - [ ] Untrusted content carries the banner.
 - [ ] Deleting tools are behind the `Destructive` option.
-- [ ] SDK calls go through `await`.
+- [ ] SDK calls go through `api.WithContext(ctx)`.
 - [ ] `go test ./...` passes — see `testing-the-harness`.
 
 Read `_examples/tool.go` for a complete annotated tool, and

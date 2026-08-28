@@ -207,6 +207,3 @@ Carried deliberately, listed in `PLAN.md` §11 with the phase that resolves them
 - Streaming is implemented in `openaiprov` only; `anthropicprov` still
   collects a full turn before the loop sees it.
 - Scopes are argument-blind — a guard can inspect `Call.Args`, and none does.
-- `tools/relay` still routes calls through the `await` shim in `client.go`.
-  The SDK's `WithContext` (v0.6.0) makes it deletable: switch each tool to
-  `api.WithContext(ctx).X(...)` and the leaked-request caveat goes with it.

@@ -47,9 +47,7 @@ func listSchedules(api *webhookrelay.API) harness.Tool {
 		Params: harness.NoParams(),
 		Needs:  see(harness.DomainSchedules),
 		Invoke: func(ctx context.Context, _ json.RawMessage) (harness.Output, error) {
-			crons, err := await(ctx, func() ([]*webhookrelay.Cron, error) {
-				return api.ListCrons(&webhookrelay.CronListOptions{})
-			})
+			crons, err := api.WithContext(ctx).ListCrons(&webhookrelay.CronListOptions{})
 			if err != nil {
 				return failed("list schedules", err), nil
 			}
@@ -106,9 +104,7 @@ func createSchedule(api *webhookrelay.API) harness.Tool {
 			if a.Enabled != nil {
 				cron.Enabled = *a.Enabled
 			}
-			created, err := await(ctx, func() (*webhookrelay.Cron, error) {
-				return api.CreateCron(cron)
-			})
+			created, err := api.WithContext(ctx).CreateCron(cron)
 			if err != nil {
 				return failed("create schedule "+a.Name, err), nil
 			}
@@ -151,9 +147,7 @@ func updateSchedule(api *webhookrelay.API) harness.Tool {
 			if a.ID == "" {
 				return harness.Problem("id is required — call relay_schedules to find it"), nil
 			}
-			current, err := await(ctx, func() (*webhookrelay.Cron, error) {
-				return api.GetCron(a.ID)
-			})
+			current, err := api.WithContext(ctx).GetCron(a.ID)
 			if err != nil {
 				return failed("get schedule "+a.ID, err), nil
 			}
@@ -178,9 +172,7 @@ func updateSchedule(api *webhookrelay.API) harness.Tool {
 			if a.Enabled != nil {
 				current.Enabled = *a.Enabled
 			}
-			updated, err := await(ctx, func() (*webhookrelay.Cron, error) {
-				return api.UpdateCron(current)
-			})
+			updated, err := api.WithContext(ctx).UpdateCron(current)
 			if err != nil {
 				return failed("update schedule "+a.ID, err), nil
 			}

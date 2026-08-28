@@ -99,9 +99,7 @@ func listBuckets(api *webhookrelay.API) harness.Tool {
 		Params: harness.NoParams(),
 		Needs:  see(harness.DomainRouting),
 		Invoke: func(ctx context.Context, _ json.RawMessage) (harness.Output, error) {
-			buckets, err := await(ctx, func() ([]*webhookrelay.Bucket, error) {
-				return api.ListBuckets(&webhookrelay.BucketListOptions{})
-			})
+			buckets, err := api.WithContext(ctx).ListBuckets(&webhookrelay.BucketListOptions{})
 			if err != nil {
 				return failed("list buckets", err), nil
 			}
@@ -132,9 +130,7 @@ func getBucket(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			bucket, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.GetBucket(a.Ref)
-			})
+			bucket, err := api.WithContext(ctx).GetBucket(a.Ref)
 			if err != nil {
 				return failed("get bucket "+a.Ref, err), nil
 			}
@@ -166,10 +162,8 @@ func createBucket(api *webhookrelay.API) harness.Tool {
 			if a.Name == "" {
 				return harness.Problem("name is required"), nil
 			}
-			bucket, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.CreateBucket(&webhookrelay.BucketCreateOptions{
-					Name: a.Name, Description: a.Description,
-				})
+			bucket, err := api.WithContext(ctx).CreateBucket(&webhookrelay.BucketCreateOptions{
+				Name: a.Name, Description: a.Description,
 			})
 			if err != nil {
 				return failed("create bucket "+a.Name, err), nil
@@ -204,9 +198,7 @@ func updateBucket(api *webhookrelay.API) harness.Tool {
 			}
 			// Read-then-write: the API replaces the record, so anything not
 			// named in the call must be carried over from what is stored.
-			current, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.GetBucket(a.Ref)
-			})
+			current, err := api.WithContext(ctx).GetBucket(a.Ref)
 			if err != nil {
 				return failed("get bucket "+a.Ref, err), nil
 			}
@@ -219,9 +211,7 @@ func updateBucket(api *webhookrelay.API) harness.Tool {
 			if a.Ephemeral != nil {
 				current.Ephemeral = *a.Ephemeral
 			}
-			updated, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.UpdateBucket(current)
-			})
+			updated, err := api.WithContext(ctx).UpdateBucket(current)
 			if err != nil {
 				return failed("update bucket "+a.Ref, err), nil
 			}
@@ -248,9 +238,7 @@ func deleteBucket(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			err = awaitErr(ctx, func() error {
-				return api.DeleteBucket(&webhookrelay.BucketDeleteOptions{Ref: a.Ref, Force: a.Force})
-			})
+			err = api.WithContext(ctx).DeleteBucket(&webhookrelay.BucketDeleteOptions{Ref: a.Ref, Force: a.Force})
 			if err != nil {
 				return failed("delete bucket "+a.Ref, err), nil
 			}

@@ -7,7 +7,6 @@
 package relay
 
 import (
-	"context"
 	"time"
 
 	webhookrelay "github.com/webhookrelay/webhookrelay-go"
@@ -15,40 +14,11 @@ import (
 	harness "github.com/webhookrelay/agent-server-harness"
 )
 
-// DefaultHTTPTimeout bounds a single API call. It is the real ceiling on a
-// leaked request: the SDK's methods take no context, so cancelling a turn frees
-// the caller but not the request already in flight.
+// DefaultHTTPTimeout bounds a single API call as a backstop. Every tool binds
+// the call to its context via api.WithContext, so a cancelled turn aborts the
+// request itself (including its rate-limiter wait and retry backoff); this
+// timeout only matters when nothing cancelled the context.
 const DefaultHTTPTimeout = 30 * time.Second
-
-// await runs a context-unaware SDK method and returns as soon as ctx is done.
-//
-// TODO(sdk-context): webhookrelay-go's methods do not accept a context. Add
-// ctx-aware variants upstream and delete this shim; until then a cancelled turn
-// leaves the HTTP request running until the client's own timeout fires.
-func await[T any](ctx context.Context, fn func() (T, error)) (T, error) {
-	type settled struct {
-		value T
-		err   error
-	}
-	done := make(chan settled, 1)
-	go func() {
-		value, err := fn()
-		done <- settled{value, err}
-	}()
-	select {
-	case s := <-done:
-		return s.value, s.err
-	case <-ctx.Done():
-		var zero T
-		return zero, ctx.Err()
-	}
-}
-
-// awaitErr is await for a method that returns only an error.
-func awaitErr(ctx context.Context, fn func() error) error {
-	_, err := await(ctx, func() (struct{}, error) { return struct{}{}, fn() })
-	return err
-}
 
 // Options configure the tool group.
 type Options struct {

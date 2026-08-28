@@ -26,9 +26,7 @@ func listInputs(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			inputs, err := await(ctx, func() ([]*webhookrelay.Input, error) {
-				return api.ListInputs(&webhookrelay.InputListOptions{Bucket: a.Bucket})
-			})
+			inputs, err := api.WithContext(ctx).ListInputs(&webhookrelay.InputListOptions{Bucket: a.Bucket})
 			if err != nil {
 				return failed("list inputs", err), nil
 			}
@@ -97,9 +95,7 @@ func updateInput(api *webhookrelay.API) harness.Tool {
 			if a.PathPrefix != nil {
 				current.PathPrefix = *a.PathPrefix
 			}
-			updated, err := await(ctx, func() (*webhookrelay.Input, error) {
-				return api.UpdateInput(current)
-			})
+			updated, err := api.WithContext(ctx).UpdateInput(current)
 			if err != nil {
 				return failed("update input "+a.ID, err), nil
 			}
@@ -112,9 +108,7 @@ func updateInput(api *webhookrelay.API) harness.Tool {
 // bucket, so this is the lookup the update path needs when the model holds only
 // an ID.
 func findInput(ctx context.Context, api *webhookrelay.API, ref string) (*webhookrelay.Input, error) {
-	inputs, err := await(ctx, func() ([]*webhookrelay.Input, error) {
-		return api.ListInputs(&webhookrelay.InputListOptions{})
-	})
+	inputs, err := api.WithContext(ctx).ListInputs(&webhookrelay.InputListOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -142,9 +136,7 @@ func listOutputs(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			outputs, err := await(ctx, func() ([]*webhookrelay.Output, error) {
-				return api.ListOutputs(&webhookrelay.OutputListOptions{Bucket: a.Bucket})
-			})
+			outputs, err := api.WithContext(ctx).ListOutputs(&webhookrelay.OutputListOptions{Bucket: a.Bucket})
 			if err != nil {
 				return failed("list outputs", err), nil
 			}
@@ -193,18 +185,14 @@ func createOutput(api *webhookrelay.API) harness.Tool {
 			if a.Bucket == "" || a.Name == "" || a.Destination == "" {
 				return harness.Problem("bucket, name and destination are all required"), nil
 			}
-			bucket, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.GetBucket(a.Bucket)
-			})
+			bucket, err := api.WithContext(ctx).GetBucket(a.Bucket)
 			if err != nil {
 				return failed("get bucket "+a.Bucket, err), nil
 			}
-			created, err := await(ctx, func() (*webhookrelay.Output, error) {
-				return api.CreateOutput(&webhookrelay.Output{
-					BucketID: bucket.ID, Name: a.Name, Destination: a.Destination,
-					FunctionID: a.FunctionID, Internal: a.Internal, LockPath: a.LockPath,
-					Timeout: a.Timeout, Description: a.Description,
-				})
+			created, err := api.WithContext(ctx).CreateOutput(&webhookrelay.Output{
+				BucketID: bucket.ID, Name: a.Name, Destination: a.Destination,
+				FunctionID: a.FunctionID, Internal: a.Internal, LockPath: a.LockPath,
+				Timeout: a.Timeout, Description: a.Description,
 			})
 			if err != nil {
 				return failed("create output "+a.Name, err), nil
@@ -273,9 +261,7 @@ func updateOutput(api *webhookrelay.API) harness.Tool {
 			if a.Description != nil {
 				current.Description = *a.Description
 			}
-			updated, err := await(ctx, func() (*webhookrelay.Output, error) {
-				return api.UpdateOutput(current)
-			})
+			updated, err := api.WithContext(ctx).UpdateOutput(current)
 			if err != nil {
 				return failed("update output "+a.ID, err), nil
 			}
@@ -288,9 +274,7 @@ func findOutput(ctx context.Context, api *webhookrelay.API, bucket, ref string) 
 	if ref == "" {
 		return nil, fmt.Errorf("output id is required")
 	}
-	outputs, err := await(ctx, func() ([]*webhookrelay.Output, error) {
-		return api.ListOutputs(&webhookrelay.OutputListOptions{Bucket: bucket})
-	})
+	outputs, err := api.WithContext(ctx).ListOutputs(&webhookrelay.OutputListOptions{Bucket: bucket})
 	if err != nil {
 		return nil, err
 	}
@@ -319,10 +303,8 @@ func deleteOutput(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			err = awaitErr(ctx, func() error {
-				return api.DeleteOutput(&webhookrelay.OutputDeleteOptions{
-					Bucket: a.Bucket, Output: a.ID,
-				})
+			err = api.WithContext(ctx).DeleteOutput(&webhookrelay.OutputDeleteOptions{
+				Bucket: a.Bucket, Output: a.ID,
 			})
 			if err != nil {
 				return failed("delete output "+a.ID, err), nil

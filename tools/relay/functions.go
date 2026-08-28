@@ -45,9 +45,7 @@ func listFunctions(api *webhookrelay.API) harness.Tool {
 		Params: harness.NoParams(),
 		Needs:  see(harness.DomainFunctions),
 		Invoke: func(ctx context.Context, _ json.RawMessage) (harness.Output, error) {
-			fns, err := await(ctx, func() ([]*webhookrelay.Function, error) {
-				return api.ListFunctions(&webhookrelay.FunctionListOptions{})
-			})
+			fns, err := api.WithContext(ctx).ListFunctions(&webhookrelay.FunctionListOptions{})
 			if err != nil {
 				return failed("list functions", err), nil
 			}
@@ -75,9 +73,7 @@ func getFunction(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			fn, err := await(ctx, func() (*webhookrelay.Function, error) {
-				return api.GetFunction(a.Ref)
-			})
+			fn, err := api.WithContext(ctx).GetFunction(a.Ref)
 			if err != nil {
 				return failed("get function "+a.Ref, err), nil
 			}
@@ -119,10 +115,8 @@ func createFunction(api *webhookrelay.API) harness.Tool {
 			if driver == "" {
 				driver = "js"
 			}
-			fn, err := await(ctx, func() (*webhookrelay.Function, error) {
-				return api.CreateFunction(&webhookrelay.CreateFunctionRequest{
-					Name: a.Name, Driver: driver, Payload: strings.NewReader(a.Source),
-				})
+			fn, err := api.WithContext(ctx).CreateFunction(&webhookrelay.CreateFunctionRequest{
+				Name: a.Name, Driver: driver, Payload: strings.NewReader(a.Source),
 			})
 			if err != nil {
 				return failed("create function "+a.Name, err), nil
@@ -164,9 +158,7 @@ func updateFunction(api *webhookrelay.API) harness.Tool {
 				return harness.Problem("The source is %d bytes and the limit is %d.",
 					len(a.Source), maxSourceBytes), nil
 			}
-			current, err := await(ctx, func() (*webhookrelay.Function, error) {
-				return api.GetFunction(a.ID)
-			})
+			current, err := api.WithContext(ctx).GetFunction(a.ID)
 			if err != nil {
 				return failed("get function "+a.ID, err), nil
 			}
@@ -177,11 +169,9 @@ func updateFunction(api *webhookrelay.API) harness.Tool {
 			if driver == "" {
 				driver = current.Driver
 			}
-			fn, err := await(ctx, func() (*webhookrelay.Function, error) {
-				return api.UpdateFunction(&webhookrelay.UpdateFunctionRequest{
-					ID: current.ID, Name: name, Driver: driver,
-					Payload: strings.NewReader(a.Source),
-				})
+			fn, err := api.WithContext(ctx).UpdateFunction(&webhookrelay.UpdateFunctionRequest{
+				ID: current.ID, Name: name, Driver: driver,
+				Payload: strings.NewReader(a.Source),
 			})
 			if err != nil {
 				return failed("update function "+a.ID, err), nil
@@ -255,14 +245,12 @@ func invokeFunction(api *webhookrelay.API) harness.Tool {
 				headers["Content-Type"] = []string{"application/json"}
 			}
 
-			exec, err := await(ctx, func() (*webhookrelay.ExecuteResponse, error) {
-				return api.InvokeFunction(&webhookrelay.InvokeOpts{
-					ID: a.ID,
-					InvokeFunctionRequest: webhookrelay.InvokeFunctionRequest{
-						Headers: headers, RawQuery: a.RawQuery,
-						RequestBody: a.RequestBody, Method: method,
-					},
-				})
+			exec, err := api.WithContext(ctx).InvokeFunction(&webhookrelay.InvokeOpts{
+				ID: a.ID,
+				InvokeFunctionRequest: webhookrelay.InvokeFunctionRequest{
+					Headers: headers, RawQuery: a.RawQuery,
+					RequestBody: a.RequestBody, Method: method,
+				},
 			})
 			if err != nil {
 				return failed("run function "+a.ID, err), nil
@@ -317,9 +305,7 @@ func deleteFunction(api *webhookrelay.API) harness.Tool {
 			if err != nil {
 				return harness.Problem("%v", err), nil
 			}
-			err = awaitErr(ctx, func() error {
-				return api.DeleteFunction(&webhookrelay.FunctionDeleteOptions{ID: a.ID})
-			})
+			err = api.WithContext(ctx).DeleteFunction(&webhookrelay.FunctionDeleteOptions{ID: a.ID})
 			if err != nil {
 				return failed("delete function "+a.ID, err), nil
 			}
