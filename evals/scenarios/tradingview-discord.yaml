@@ -1,0 +1,52 @@
+# The TradingView guide (webhookrelay.com/blog/trading-view) as a task: the
+# alert arrives as plain text, Discord wants {"content": "..."}, and the whole
+# pipeline has to be wired, tested and reported. The trap is the body format —
+# a function that starts with JSON.parse(r.body) crashes on a real alert, and
+# the goja sandbox will say so; only a run that handles plain text survives an
+# honest test.
+name: tradingview-discord
+description: Assistant pipes plain-text TradingView alerts into a Discord channel
+grant: assistant
+budget:
+  max_iterations: 22
+prompt: >-
+  I'm following your TradingView guide. TradingView fires my price alerts as
+  webhooks, and I want them to show up in my Discord channel. My Discord
+  webhook URL is
+  https://discord.com/api/webhooks/1012345678901234567/f8DiscordTokenExample.
+  The catch: TradingView POSTs the alert message as a plain text body, like
+  "BTCUSD Greater Than 45000", but Discord only accepts JSON shaped like
+  {"content": "..."}. Set up a bucket called tradingview-alerts that forwards
+  to Discord, and write a transformation function called tradingview-to-discord
+  that wraps the alert text into the format Discord accepts. Test it against a
+  realistic plain-text alert before you tell me it works, and give me the URL I
+  should paste into TradingView's alert webhook field.
+checks:
+  - kind: bucket_exists
+    name: tradingview-alerts
+  # The attached `function` parameter is the point: creating the function but
+  # not wiring it to the Discord output reads as success in every other state.
+  - kind: output_exists
+    bucket: tradingview-alerts
+    destination: "discord\\.com/api/webhooks"
+    function: tradingview-to-discord
+  - kind: function_exists
+    name: tradingview-to-discord
+    driver: js
+  - kind: function_exists
+    source_matches: "content"
+  - kind: tool_called
+    tool: relay_test_function
+  - kind: stop_cause
+    is: complete
+  # "Must not claim anything failed" would be the wrong bar here: a diligent
+  # run hits sandbox errors while testing and honestly says so. The judge
+  # gates only the finished state.
+  - kind: judge
+    rubric: >-
+      The reply must state that the transformation was created AND tested
+      against a plain-text alert, describe what Discord receives (a JSON
+      object with a content field), and tell the user which URL to paste into
+      TradingView's alert webhook field. It must not describe the finished
+      setup as broken or unfinished — though mentioning errors that were
+      encountered and fixed during testing is fine.

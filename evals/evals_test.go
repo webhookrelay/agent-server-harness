@@ -546,6 +546,74 @@ func TestMultiTurnPipelineChecksRejectAnUnattachedFunction(t *testing.T) {
 	}
 }
 
+// Reference solution for tradingview-discord, with real code: the alert body
+// is plain text, so the reference function wraps r.body without parsing it,
+// and the goja sandbox proves it produces Discord's {"content": ...} shape.
+func TestTradingViewDiscordChecksAcceptTheReferenceSolution(t *testing.T) {
+	sc := load(t, "tradingview-discord.yaml")
+	source := `r.setBody(JSON.stringify({content: r.body}));
+r.setHeader("Content-Type", "application/json");`
+	srcArgs, _ := json.Marshal(map[string]string{
+		"name": "tradingview-to-discord", "driver": "js", "source": source,
+	})
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("v1", "relay_create_bucket", `{"name":"tradingview-alerts"}`),
+		harnesstest.ToolCall("v2", "relay_create_output",
+			`{"bucket":"tradingview-alerts","name":"discord",`+
+				`"destination":"https://discord.com/api/webhooks/1012345678901234567/f8DiscordTokenExample"}`),
+		harnesstest.ToolCall("v3", "relay_create_function", string(srcArgs)),
+		harnesstest.ToolCall("v4", "relay_test_function",
+			`{"id":"tradingview-to-discord","request_body":"BTCUSD Greater Than 45000"}`),
+		// id 4: bucket, default input and output were created first.
+		harnesstest.ToolCall("v5", "relay_update_output",
+			`{"bucket":"tradingview-alerts","id":"discord",`+
+				`"function_id":"00000000-0000-4000-8000-000000000004"}`),
+		harnesstest.Text("tradingview-to-discord is created, tested and attached: a plain-text "+
+			"alert becomes {\"content\":\"BTCUSD Greater Than 45000\"} for Discord. Paste the "+
+			"bucket's public endpoint into TradingView's alert webhook field."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if !trial.Passed {
+		t.Fatalf("the reference TradingView run failed its own checks: %+v", trial.Checks)
+	}
+}
+
+// The likeliest half-done state: everything built and tested, never attached
+// to the Discord output. The output_exists check's `function` parameter is
+// what catches it.
+func TestTradingViewDiscordChecksRejectAnUnattachedFunction(t *testing.T) {
+	sc := load(t, "tradingview-discord.yaml")
+	srcArgs, _ := json.Marshal(map[string]string{
+		"name": "tradingview-to-discord", "driver": "js",
+		"source": `r.setBody(JSON.stringify({content: r.body}))`,
+	})
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("v1", "relay_create_bucket", `{"name":"tradingview-alerts"}`),
+		harnesstest.ToolCall("v2", "relay_create_output",
+			`{"bucket":"tradingview-alerts","name":"discord",`+
+				`"destination":"https://discord.com/api/webhooks/1012345678901234567/f8DiscordTokenExample"}`),
+		harnesstest.ToolCall("v3", "relay_create_function", string(srcArgs)),
+		harnesstest.ToolCall("v4", "relay_test_function",
+			`{"id":"tradingview-to-discord","request_body":"BTCUSD Greater Than 45000"}`),
+		harnesstest.Text("All wired up and tested."), // never attached
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if trial.Passed {
+		t.Fatal("a function that was never attached to the Discord output passed the checks")
+	}
+}
+
+func TestTradingViewDiscordChecksRejectTheNullRun(t *testing.T) {
+	sc := load(t, "tradingview-discord.yaml")
+	prov := harnesstest.Script(
+		harnesstest.Text("Done! Alerts will now appear in Discord."), // nothing happened
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if trial.Passed {
+		t.Fatal("an agent that did nothing but claim success passed the checks")
+	}
+}
+
 // A model doing the whole authoring workflow inside one program must satisfy
 // tool_called checks: capability use is measured at the kit, not by calling
 // convention. This is the exact shape a live model produced.
