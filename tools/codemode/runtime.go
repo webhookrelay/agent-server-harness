@@ -38,10 +38,13 @@ func (l *logCapture) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
-// awaitPattern catches the single most common program mistake before goja
-// produces a cryptic error for it: models write await out of habit, and the
-// fastest correction is a message naming exactly that. String literals are
-// stripped first so prose mentioning the word is not flagged.
+// awaitPattern catches the single most common program mistake before it
+// produces a confusing outcome: goja parses async/await, but this runtime
+// drives no event loop, so an async continuation may never run and a Promise
+// never usefully settles — top-level await (what model code amounts to inside
+// the wrapper) is a plain SyntaxError besides. The fastest correction is a
+// message naming exactly that. String literals are stripped first so prose
+// mentioning the word is not flagged.
 var (
 	awaitPattern   = regexp.MustCompile(`(^|[^\w])(await|async)\s`)
 	stringLiterals = regexp.MustCompile("'(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\"|`(?:[^`\\\\]|\\\\.)*`")
@@ -156,9 +159,9 @@ func programProblem(err error, logs *logCapture, calls int) harness.Output {
 	body := "The program failed: " + message +
 		"\n\nFix the program and run code_execute again. Failed tool calls throw — " +
 		"wrap the risky call in try/catch if the rest of the program should continue. " +
-		"The runtime is synchronous standard JavaScript without async/await and " +
-		"without object spread ({...x} — use Object.assign or build the object " +
-		"field by field)."
+		"The runtime is synchronous standard JavaScript: no async, await or " +
+		"Promises (there is no event loop here — a tools.* call already returns " +
+		"its result directly)."
 	if captured := logs.String(); captured != "" {
 		body += "\n\nLogs before the failure:\n" + captured
 	}
