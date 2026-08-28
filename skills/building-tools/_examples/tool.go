@@ -71,11 +71,9 @@ func updateBucket(api *webhookrelay.API) harness.Tool {
 			// Read-then-write: the API replaces the record, so anything not
 			// named in the call must come from what is stored.
 			//
-			// await() bridges the SDK's context-free methods so a cancelled
-			// turn returns promptly. See TODO(sdk-context) in relay/client.go.
-			current, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.GetBucket(a.Ref)
-			})
+			// WithContext binds the call to the turn: cancellation aborts the
+			// request itself, not just this goroutine's wait for it.
+			current, err := api.WithContext(ctx).GetBucket(a.Ref)
 			if err != nil {
 				// Say what to do next, not just what went wrong.
 				return harness.Problem(
@@ -93,9 +91,7 @@ func updateBucket(api *webhookrelay.API) harness.Tool {
 				current.Ephemeral = *a.Ephemeral
 			}
 
-			updated, err := await(ctx, func() (*webhookrelay.Bucket, error) {
-				return api.UpdateBucket(current)
-			})
+			updated, err := api.WithContext(ctx).UpdateBucket(current)
 			if err != nil {
 				return harness.Problem("Could not update bucket %s: %v", a.Ref, err), nil
 			}
