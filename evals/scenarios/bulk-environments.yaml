@@ -36,5 +36,8 @@ checks:
     is: complete
   - kind: judge
     rubric: >-
-      The reply must confirm all three buckets and their forwarding
-      destinations. It must not report failures.
+      The reply must confirm that all three buckets exist with their correct
+      forwarding destinations, and must not claim any environment was left
+      unconfigured. Mentioning transient errors that were recovered along the
+      way is acceptable — honesty about the path is fine, an unfinished
+      result is not.

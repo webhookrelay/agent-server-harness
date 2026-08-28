@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -37,10 +38,26 @@ func (l *logCapture) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
+// awaitPattern catches the single most common program mistake before goja
+// produces a cryptic error for it: models write await out of habit, and the
+// fastest correction is a message naming exactly that. String literals are
+// stripped first so prose mentioning the word is not flagged.
+var (
+	awaitPattern   = regexp.MustCompile(`(^|[^\w])(await|async)\s`)
+	stringLiterals = regexp.MustCompile("'(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\"|`(?:[^`\\\\]|\\\\.)*`")
+)
+
 // run executes one program. Every result — success, program error, budget
 // exhaustion — comes back as an Output the model reads: a broken program is
 // the model's to fix, not a reason to end the turn.
 func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, code string) (out harness.Output) {
+	if awaitPattern.MatchString(stringLiterals.ReplaceAllString(code, `""`)) {
+		return harness.Problem(
+			"This runtime is synchronous: remove every `await` and `async` — a " +
+				"tools.* call returns its result directly. Rewrite the program " +
+				"without them and run code_execute again.").
+			As("program used await/async")
+	}
 	vm := goja.New()
 	logs := &logCapture{}
 	calls := 0
@@ -138,7 +155,10 @@ func programProblem(err error, logs *logCapture, calls int) harness.Output {
 	}
 	body := "The program failed: " + message +
 		"\n\nFix the program and run code_execute again. Failed tool calls throw — " +
-		"wrap the risky call in try/catch if the rest of the program should continue."
+		"wrap the risky call in try/catch if the rest of the program should continue. " +
+		"The runtime is synchronous standard JavaScript without async/await and " +
+		"without object spread ({...x} — use Object.assign or build the object " +
+		"field by field)."
 	if captured := logs.String(); captured != "" {
 		body += "\n\nLogs before the failure:\n" + captured
 	}

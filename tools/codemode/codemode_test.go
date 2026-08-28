@@ -242,3 +242,29 @@ func TestCodemodeKitConformance(t *testing.T) {
 	kit, _ := rig(t, codemode.Options{})
 	suite.Run(t, &harnesstest.KitSuite{Kit: kit})
 }
+
+// The most common program mistake gets the fastest possible correction: name
+// it before goja produces a cryptic error for it.
+func TestAwaitIsCaughtBeforeExecution(t *testing.T) {
+	kit, created := rig(t, codemode.Options{})
+	out := execute(t, kit, editor, `var b = await tools.item_create({name: "x"}); return b;`)
+	require.True(t, out.Failed)
+	require.Contains(t, out.Body, "synchronous", "the await trap was not named: %s", out.Body)
+	require.Zero(t, created.Load())
+
+	// The word inside a string is not the keyword; the program must run.
+	out = execute(t, kit, editor, `return "we await the results";`)
+	require.False(t, out.Failed, out.Body)
+}
+
+// Models reach for "name" or "tools" as the parameter; honoring the alias
+// beats a wasted round trip.
+func TestDocsAcceptParameterAliases(t *testing.T) {
+	kit, _ := rig(t, codemode.Options{})
+	for _, key := range []string{"tool", "name", "tools"} {
+		raw, _ := json.Marshal(map[string]string{key: "item_create"})
+		out := kit.Run(context.Background(), harness.Call{Tool: "code_docs", Args: raw, Grant: editor})
+		require.Contains(t, out.Body, "name (string, required)",
+			"alias %q did not resolve to the signature: %s", key, out.Body)
+	}
+}

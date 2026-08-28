@@ -189,9 +189,20 @@ func (g *Group) docsTool() harness.Tool {
 			a, err := harness.Decode[struct {
 				Query string `json:"query"`
 				Tool  string `json:"tool"`
+				// Aliases models reach for; honoring them beats a round trip
+				// spent teaching the model our parameter name.
+				Name  string `json:"name"`
+				Tools string `json:"tools"`
 			}](args)
 			if err != nil {
 				return harness.Problem("%v", err), nil
+			}
+			if a.Tool == "" {
+				if a.Name != "" {
+					a.Tool = a.Name
+				} else if a.Tools != "" {
+					a.Tool = a.Tools
+				}
 			}
 			grant, ok := harness.CallGrant(ctx)
 			if !ok {
