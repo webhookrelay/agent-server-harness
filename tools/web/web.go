@@ -1,6 +1,6 @@
-// Package web gives the agent search and fetch over the open internet, which it
-// needs to answer "what does Shopify's order webhook look like" without
-// guessing.
+// Package web gives the agent search, research and fetch over the open
+// internet, which it needs to answer "what does Shopify's order webhook look
+// like" without guessing.
 //
 // It is also the most dangerous tool group in the harness. Everything it
 // returns is untrusted text that lands in the model's context, and the URLs it
@@ -23,17 +23,18 @@ import (
 )
 
 const (
-	exaEndpoint    = "https://api.exa.ai/search"
-	defaultTimeout = 20 * time.Second
-	maxFetchBytes  = 80 << 10
-	userAgent      = "webhookrelay-agent-harness/1.0"
+	exaSearchEndpoint = "https://api.exa.ai/search"
+	exaAnswerEndpoint = "https://api.exa.ai/answer"
+	defaultTimeout    = 20 * time.Second
+	maxFetchBytes     = 80 << 10
+	userAgent         = "webhookrelay-agent-harness/1.0"
 )
 
 // Options configure the web tool group.
 type Options struct {
-	// ExaAPIKey enables web_search. When empty the search tool is not
-	// registered at all — a tool that always fails is worse than an absent one,
-	// because the model plans around it.
+	// ExaAPIKey enables web_search and web_research. When empty neither tool
+	// is registered at all — a tool that always fails is worse than an absent
+	// one, because the model plans around it.
 	ExaAPIKey string
 	// Timeout bounds one outbound call. Zero uses defaultTimeout.
 	Timeout time.Duration
@@ -55,9 +56,44 @@ func Tools(opts Options) []harness.Tool {
 
 	tools := []harness.Tool{fetchTool(client)}
 	if opts.ExaAPIKey != "" {
-		tools = append(tools, searchTool(client, opts.ExaAPIKey))
+		tools = append(tools,
+			searchTool(client, opts.ExaAPIKey, exaSearchEndpoint),
+			researchTool(client, opts.ExaAPIKey, exaAnswerEndpoint),
+		)
 	}
 	return tools
+}
+
+// exaPost sends one request to an Exa endpoint and returns the raw body of a
+// 200. The error text is written for the model — every caller surfaces it as a
+// Problem, not up the stack.
+func exaPost(ctx context.Context, client *http.Client, endpoint, apiKey string, payload any) ([]byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("user-agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("the request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("could not read the response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the service returned HTTP %d", resp.StatusCode)
+	}
+	return raw, nil
 }
 
 type exaResult struct {
@@ -69,22 +105,26 @@ type exaResult struct {
 	Summary       string   `json:"summary"`
 }
 
-func searchTool(client *http.Client, apiKey string) harness.Tool {
+func searchTool(client *http.Client, apiKey, endpoint string) harness.Tool {
 	return harness.Tool{
 		Name: "web_search",
 		Purpose: "Search the web for third-party documentation and payload examples — what " +
 			"fields a Stripe or Shopify webhook carries, the shape Slack's incoming-webhook " +
 			"API expects, how a provider signs its requests. Reach for it before writing a " +
-			"transformation for a provider you do not know cold. For Webhook Relay's own " +
-			"documentation use docs_read instead. If the account already receives this " +
-			"provider's traffic, relay_delivery_log beats searching — it shows the real " +
-			"payload rather than a documented one.",
+			"transformation for a provider you do not know cold. Use web_research instead " +
+			"when you want one sourced answer rather than pages to read. For Webhook " +
+			"Relay's own documentation use docs_read instead. If the account already " +
+			"receives this provider's traffic, relay_delivery_log beats searching — it " +
+			"shows the real payload rather than a documented one.",
 		Params: harness.Object(
 			harness.Text("query",
 				"What you want to know, as a sentence — e.g. 'Shopify orders/create webhook payload fields'.").Required(),
 			harness.Number("results", "How many results, 1 to 10. Defaults to 5."),
 			harness.Choice("category", "Optional category to narrow the search.",
 				"company", "news", "pdf", "github"),
+			harness.Text("summary",
+				"Optional focused question answered in a sentence or two per result — e.g. "+
+					"'which payload fields does it list?'. Cheaper than reading every page."),
 		),
 		Needs: harness.Need(harness.DomainWeb, harness.Run),
 		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
@@ -92,6 +132,7 @@ func searchTool(client *http.Client, apiKey string) harness.Tool {
 				Query    string `json:"query"`
 				Results  int    `json:"results"`
 				Category string `json:"category"`
+				Summary  string `json:"summary"`
 			}](args)
 			if err != nil {
 				return harness.Problem("%v", err), nil
@@ -107,43 +148,26 @@ func searchTool(client *http.Client, apiKey string) harness.Tool {
 				n = 10
 			}
 
+			contents := map[string]any{
+				"text":       map[string]any{"maxCharacters": 1500},
+				"highlights": map[string]any{"numSentences": 2, "highlightsPerUrl": 2},
+			}
+			if strings.TrimSpace(a.Summary) != "" {
+				contents["summary"] = map[string]any{"query": a.Summary}
+			}
 			payload := map[string]any{
 				"query":      a.Query,
 				"type":       "auto",
 				"numResults": n,
-				"contents": map[string]any{
-					"text":       map[string]any{"maxCharacters": 1500},
-					"highlights": map[string]any{"numSentences": 2, "highlightsPerUrl": 2},
-				},
+				"contents":   contents,
 			}
 			if a.Category != "" {
 				payload["category"] = a.Category
 			}
-			body, err := json.Marshal(payload)
-			if err != nil {
-				return harness.Problem("%v", err), nil
-			}
 
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, exaEndpoint, bytes.NewReader(body))
+			raw, err := exaPost(ctx, client, endpoint, apiKey, payload)
 			if err != nil {
-				return harness.Problem("%v", err), nil
-			}
-			req.Header.Set("x-api-key", apiKey)
-			req.Header.Set("content-type", "application/json")
-			req.Header.Set("user-agent", userAgent)
-
-			resp, err := client.Do(req)
-			if err != nil {
-				return harness.Problem("Search failed: %v", err), nil
-			}
-			defer resp.Body.Close()
-
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-			if err != nil {
-				return harness.Problem("Could not read the search response: %v", err), nil
-			}
-			if resp.StatusCode != http.StatusOK {
-				return harness.Problem("Search returned HTTP %d.", resp.StatusCode), nil
+				return harness.Problem("Search failed: %v.", err), nil
 			}
 
 			var decoded struct {
@@ -160,6 +184,79 @@ func searchTool(client *http.Client, apiKey string) harness.Tool {
 			out := harness.Data(decoded.Results)
 			out.Body = untrustedBanner + out.Body
 			return out.As("%d results for %q", len(decoded.Results), clip(a.Query, 40)), nil
+		},
+	}
+}
+
+// exaCitation is the projection of an /answer citation: enough to find and
+// verify the source, none of the page text — the answer already carries what
+// the model needs, and the page is one web_read away.
+type exaCitation struct {
+	Title         string `json:"title,omitempty"`
+	URL           string `json:"url"`
+	PublishedDate string `json:"publishedDate,omitempty"`
+}
+
+func researchTool(client *http.Client, apiKey, endpoint string) harness.Tool {
+	return harness.Tool{
+		Name: "web_research",
+		Purpose: "Ask the open web a question and get one synthesised answer with source " +
+			"citations — 'how does Stripe sign webhook payloads', 'what fields does " +
+			"Shopify's orders/create webhook carry'. Use it when you want a direct answer; " +
+			"use web_search when you want the pages themselves. The answer is " +
+			"machine-written from public pages, so before you encode a detail into a " +
+			"function or a route, confirm it with web_read on a cited page — or better, " +
+			"against a real delivery in relay_delivery_log.",
+		Params: harness.Object(
+			harness.Text("query", "The question, as a full sentence.").Required(),
+		),
+		Needs: harness.Need(harness.DomainWeb, harness.Run),
+		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
+			a, err := harness.Decode[struct {
+				Query string `json:"query"`
+			}](args)
+			if err != nil {
+				return harness.Problem("%v", err), nil
+			}
+			if strings.TrimSpace(a.Query) == "" {
+				return harness.Problem("query is required"), nil
+			}
+
+			raw, err := exaPost(ctx, client, endpoint, apiKey, map[string]any{
+				"query": a.Query,
+				"text":  false,
+			})
+			if err != nil {
+				return harness.Problem("Research failed: %v.", err), nil
+			}
+
+			var decoded struct {
+				Answer    string        `json:"answer"`
+				Citations []exaCitation `json:"citations"`
+			}
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				return harness.Problem("Could not parse the research response: %v", err), nil
+			}
+			if strings.TrimSpace(decoded.Answer) == "" {
+				return harness.Say("No answer came back. Try web_search, or read a " +
+					"documentation URL directly if you know one.").As("no answer"), nil
+			}
+
+			var b strings.Builder
+			b.WriteString(untrustedBanner)
+			b.WriteString(clip(decoded.Answer, maxFetchBytes))
+			if len(decoded.Citations) > 0 {
+				b.WriteString("\n\nSources:")
+				for _, c := range decoded.Citations {
+					b.WriteString("\n- ")
+					if c.Title != "" {
+						b.WriteString(c.Title)
+						b.WriteString(" — ")
+					}
+					b.WriteString(c.URL)
+				}
+			}
+			return harness.Say(b.String()).As("answered %q", clip(a.Query, 40)), nil
 		},
 	}
 }

@@ -138,7 +138,7 @@ func runCheck(argv []string) error {
 	if os.Getenv("EXA_API_KEY") != "" {
 		report(true, "web search", "EXA_API_KEY is set")
 	} else {
-		report(true, "web search", "EXA_API_KEY unset — web_search will not be offered")
+		report(true, "web search", "EXA_API_KEY unset — web_search and web_research will not be offered")
 	}
 
 	a, err := build(&o)

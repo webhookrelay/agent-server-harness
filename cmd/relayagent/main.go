@@ -53,7 +53,7 @@ Grants, from least to most powerful:
 Environment:
   RELAY_API_KEY      required — a Webhook Relay API key (my.webhookrelay.com/tokens)
   ANTHROPIC_API_KEY  required unless an "ant auth login" profile is present
-  EXA_API_KEY        optional — without it, web search is not offered at all
+  EXA_API_KEY        optional — without it, web search and research are not offered at all
   PLAYBOOKS_DIR      optional — a checkout of github.com/webhookrelay/skills
 
 Run "relayagent <command> -h" for a command's flags.
