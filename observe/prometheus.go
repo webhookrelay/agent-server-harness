@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	harness "github.com/webhookrelay/agent-server-harness"
 )
 
 // Prometheus is a Metrics implementation backed by prometheus collectors.
@@ -14,6 +16,10 @@ type Prometheus struct {
 	turnTime   prometheus.Histogram
 	iterations prometheus.Histogram
 	tokens     *prometheus.CounterVec
+	modelCalls *prometheus.CounterVec
+	modelTime  *prometheus.HistogramVec
+	ttft       *prometheus.HistogramVec
+	tokenRate  *prometheus.HistogramVec
 }
 
 // NewPrometheus builds and registers the harness collectors. The namespace
@@ -55,9 +61,29 @@ func NewPrometheus(reg prometheus.Registerer, namespace string) (*Prometheus, er
 				"Cache hit ratio: cache_read over prompt-shaped tokens — keep it high; " +
 				"a drop usually means the prompt prefix stopped being stable.",
 		}, []string{"direction"}),
+		modelCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "model_calls_total",
+			Help: "Model provider attempts by provider and outcome.",
+		}, []string{"provider", "outcome"}),
+		modelTime: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Name: "model_call_duration_seconds",
+			Help:    "End-to-end model provider latency per attempt.",
+			Buckets: prometheus.ExponentialBuckets(0.1, 2, 11),
+		}, []string{"provider"}),
+		ttft: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Name: "model_ttft_seconds",
+			Help:    "Time to first generated token for streamed model responses.",
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 11),
+		}, []string{"provider"}),
+		tokenRate: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Name: "model_output_tokens_per_second",
+			Help:    "Output-token generation throughput after first token.",
+			Buckets: prometheus.ExponentialBuckets(1, 2, 11),
+		}, []string{"provider"}),
 	}
 	for _, c := range []prometheus.Collector{
 		p.toolCalls, p.toolTime, p.turns, p.turnTime, p.iterations, p.tokens,
+		p.modelCalls, p.modelTime, p.ttft, p.tokenRate,
 	} {
 		if err := reg.Register(c); err != nil {
 			return nil, err
@@ -82,4 +108,20 @@ func (p *Prometheus) Tokens(input, output, cacheRead, cacheWrite int) {
 	p.tokens.WithLabelValues("output").Add(float64(output))
 	p.tokens.WithLabelValues("cache_read").Add(float64(cacheRead))
 	p.tokens.WithLabelValues("cache_write").Add(float64(cacheWrite))
+}
+
+// Inference implements InferenceMetrics.
+func (p *Prometheus) Inference(trace harness.InferenceTrace) {
+	outcome := "ok"
+	if trace.Failed {
+		outcome = "failed"
+	}
+	p.modelCalls.WithLabelValues(trace.Provider, outcome).Inc()
+	p.modelTime.WithLabelValues(trace.Provider).Observe(trace.Latency.Seconds())
+	if trace.HasTTFT {
+		p.ttft.WithLabelValues(trace.Provider).Observe(trace.TTFT.Seconds())
+		if rate := trace.OutputTokensPerSecond(); rate > 0 {
+			p.tokenRate.WithLabelValues(trace.Provider).Observe(rate)
+		}
+	}
 }

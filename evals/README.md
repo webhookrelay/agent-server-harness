@@ -52,11 +52,12 @@ source .env
 go run ./cmd/agenteval run -trials 3
 ```
 `-metrics :9090` serves Prometheus metrics (tool calls by outcome, turns by
-stop cause, tokens) for the duration of the run; embedding hosts pass an
+stop cause, tokens, provider latency, TTFT and output tokens/sec) for the duration of the run; embedding hosts pass an
 `observe.Metrics` into `evals.Config` for the same numbers, and bridge their
 own logging library in with `observe.ToSlog`.
 The JSON report (default `eval-report.json`) is the record — full transcripts
-included; the rendered table is a view. Keep reports from before a prompt or
+included, along with model calls, failed attempts, latency, TTFT and generation
+time; the rendered table is a view. Keep reports from before a prompt or
 grant change and `compare` them after.
 
 **Trials.** One trial is a smoke test. When a number matters, run 3+ and read
@@ -125,6 +126,7 @@ Check kinds: `bucket_exists/absent`, `output_exists/absent`,
 `research_parallelism` (with `min`),
 `tool_called` (with `args_match`) / `tool_not_called`, `refused` (with
 `needs`) / `not_refused`, `answer_matches`, `stop_cause`, `max_tool_calls`,
+`max_executed_calls`,
 `judge`. Any check with `optional: true` is reported but does not fail the
 trial — use that for judge scores on comparative runs.
 

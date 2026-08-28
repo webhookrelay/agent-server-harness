@@ -91,6 +91,26 @@ func TestOneProgramManyCalls(t *testing.T) {
 	require.Contains(t, out.Body, "had 1 existing", "console output was lost")
 }
 
+func TestProgramCanTraverseStructuredResultWithGuidance(t *testing.T) {
+	withGuidance := harness.Tool{
+		Name: "create_with_guidance", Purpose: "Create and return an ID.", Params: harness.NoParams(),
+		Needs: harness.Need(harness.DomainRouting, harness.Change),
+		Invoke: func(context.Context, json.RawMessage) (harness.Output, error) {
+			return harness.Data(map[string]string{"id": "made-1"}).
+				Plus("Now test it before attaching it."), nil
+		},
+	}
+	code := codemode.New(codemode.Options{})
+	kit, err := harness.NewKit([]harness.Tool{withGuidance}, code.Tools())
+	require.NoError(t, err)
+	code.Bind(kit)
+
+	out := execute(t, kit, editor, `return tools.create_with_guidance().id;`)
+	require.False(t, out.Failed, out.Body)
+	require.Contains(t, out.Body, "made-1",
+		"code mode discarded the structured ID and forced a later lookup")
+}
+
 // Invariant 4, inside programs: what the grant does not permit is not bound.
 func TestUnpermittedToolsAreNotBound(t *testing.T) {
 	kit, created := rig(t, codemode.Options{})

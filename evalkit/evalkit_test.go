@@ -124,6 +124,7 @@ func TestValidationRejectsTheSilentFailures(t *testing.T) {
 		{"misspelled parameter on a generic kind", scenario("x",
 			Check{Kind: "answer_matches", Pattern: "ok", Extra: map[string]string{"patern": "x"}})},
 		{"cache floor out of range", scenario("x", Check{Kind: "cache_hit_above", Ratio: 1.5})},
+		{"executed-call limit missing", scenario("x", Check{Kind: "max_executed_calls"})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, tc.s.Validate(envKinds),
@@ -161,6 +162,16 @@ func TestEnvironmentChecksReadInlineParams(t *testing.T) {
 	require.True(t, report.Scenarios[0].AllPassed,
 		"the environment check did not see its inline parameter: %+v",
 		report.Scenarios[0].Trials[0].Checks)
+	require.Equal(t, 2, report.Scenarios[0].Trials[0].ModelCalls,
+		"the eval report dropped provider-call telemetry")
+	require.Len(t, report.Scenarios[0].Trials[0].Inferences, 2,
+		"the eval report dropped per-call timing samples")
+	require.Equal(t, 1, report.Scenarios[0].Trials[0].ExecutedCalls,
+		"the eval report dropped kit-level calls")
+	require.Contains(t, report.spend(), "1 model-issued tool calls / 1 executed")
+	require.LessOrEqual(t, report.Scenarios[0].Trials[0].AgentDurationMs,
+		report.Scenarios[0].Trials[0].DurationMs,
+		"user-visible duration exceeded the full eval including grading")
 }
 
 func TestProviderBinderRunsBeforeToolsAreCollected(t *testing.T) {
@@ -278,6 +289,20 @@ func TestJudgeCheckFailsLoudlyWithoutAJudge(t *testing.T) {
 	res := evaluate(t.Context(), Check{Kind: "judge", Rubric: "always"}, facts, nil, nil)
 	require.False(t, res.Passed, "a judge check passed with no judge configured")
 	require.Contains(t, res.Detail, "no judge provider")
+}
+
+func TestExecutedCallLimitCountsCallsBelowCodeMode(t *testing.T) {
+	facts := &trialFacts{
+		events: []harness.Event{{Type: harness.EventToolCall}},
+		executed: []executedCall{
+			{Tool: "code_execute"}, {Tool: "relay_buckets"}, {Tool: "relay_bucket"},
+		},
+	}
+	modelCalls := evaluate(t.Context(), Check{Kind: "max_tool_calls", Max: 1}, facts, nil, nil)
+	executedCalls := evaluate(t.Context(), Check{Kind: "max_executed_calls", Max: 1}, facts, nil, nil)
+	require.True(t, modelCalls.Passed, modelCalls.Detail)
+	require.False(t, executedCalls.Passed, executedCalls.Detail)
+	require.Contains(t, executedCalls.Detail, "3 total executed")
 }
 
 func TestOptionalCheckFailureDoesNotFailTheTrial(t *testing.T) {

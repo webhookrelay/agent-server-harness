@@ -3,6 +3,8 @@ package harness
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
 )
 
 // EventType classifies what happened. The set is deliberately small: a host
@@ -82,6 +84,74 @@ type UsageTotals struct {
 	Iterations   int `json:"iterations"`
 	ToolCalls    int `json:"tool_calls"`
 	Compactions  int `json:"compactions,omitempty"`
+	// ModelCalls counts provider attempts, including failed attempts that are
+	// retried. The duration fields are sums so stores can aggregate them without
+	// averaging averages.
+	ModelCalls        int   `json:"model_calls,omitempty"`
+	ModelFailures     int   `json:"model_failures,omitempty"`
+	ModelLatencyMs    int64 `json:"model_latency_ms,omitempty"`
+	TTFTSamples       int   `json:"ttft_samples,omitempty"`
+	TTFTTotalMs       int64 `json:"ttft_total_ms,omitempty"`
+	GenerationMs      int64 `json:"generation_ms,omitempty"`
+	TimedOutputTokens int   `json:"timed_output_tokens,omitempty"`
+}
+
+// AverageModelLatency is the mean wall-clock duration of one provider attempt.
+func (u UsageTotals) AverageModelLatency() time.Duration {
+	if u.ModelCalls == 0 {
+		return 0
+	}
+	return time.Duration(u.ModelLatencyMs/int64(u.ModelCalls)) * time.Millisecond
+}
+
+// AverageTTFT returns mean time to first generated token over streamed calls.
+// The boolean is false when no provider supplied TTFT.
+func (u UsageTotals) AverageTTFT() (time.Duration, bool) {
+	if u.TTFTSamples == 0 {
+		return 0, false
+	}
+	return time.Duration(u.TTFTTotalMs/int64(u.TTFTSamples)) * time.Millisecond, true
+}
+
+// OutputTokensPerSecond is aggregate generation throughput over calls with a
+// measured TTFT. It excludes queue/prefill time and non-streaming calls.
+func (u UsageTotals) OutputTokensPerSecond() float64 {
+	if u.GenerationMs <= 0 {
+		return 0
+	}
+	return float64(u.TimedOutputTokens) / (float64(u.GenerationMs) / 1000)
+}
+
+// InferenceTrace describes one provider attempt. It contains no prompt,
+// response, arguments, or error text, so a telemetry sink cannot leak customer
+// content by recording it.
+type InferenceTrace struct {
+	At         time.Time
+	Provider   string
+	Attempt    int
+	Failed     bool
+	StopReason llm.StopReason
+	Latency    time.Duration
+	TTFT       time.Duration
+	HasTTFT    bool
+	Usage      llm.Usage
+}
+
+// GenerationDuration is time after the first token until the response ended.
+func (t InferenceTrace) GenerationDuration() time.Duration {
+	if !t.HasTTFT || t.Latency <= t.TTFT {
+		return 0
+	}
+	return t.Latency - t.TTFT
+}
+
+// OutputTokensPerSecond reports generation throughput for this attempt.
+func (t InferenceTrace) OutputTokensPerSecond() float64 {
+	generation := t.GenerationDuration()
+	if generation <= 0 {
+		return 0
+	}
+	return float64(t.Usage.OutputTokens) / generation.Seconds()
 }
 
 // StopCause says why a turn ended. Anything other than StopCauseComplete means

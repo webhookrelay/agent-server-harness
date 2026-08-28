@@ -287,8 +287,9 @@ the generic conformance suites — run `KitSuite` against any new assembly, and
 | `tools/codemode` | one JS program, many tool calls: goja over `Kit.Run`, catalog hidden by grant, `code_docs` for progressive disclosure — see the §2 exception |
 | `cmd/relayagent/` | CLI and reference host |
 | `harnesstest/` | generic validation: the scripted provider and the testify conformance suites (`KitSuite`, `LoopSuite`) any host runs against its own assembly |
-| `observe/` | the operational seam: `Metrics` with a Prometheus implementation, guard and turn observers, and the pluggable `Logger` with slog bridges |
-| `sessionstore/` | gorm-backed conversation persistence: pass a `*gorm.DB` (or a postgres URL), get resumable histories plus tool-call analytics |
+| `observe/` | the operational seam: `Metrics` with Prometheus tool/turn/token plus provider latency, TTFT and throughput collectors, and the pluggable `Logger` with slog bridges |
+| `sessionstore/` | gorm-backed conversation persistence: resumable histories, batched inference telemetry, tool-call analytics and transcript-review records |
+| `sessionreview/` | offline transcript inspection and optional tool-less model review: evidence-backed findings and inert heuristic candidates |
 | `evalkit/` | the generic eval engine: scenarios, concurrent trials, grading, judge, reports — product-agnostic; environments plug in |
 | `evals/`, `cmd/agenteval/` | the Webhook Relay evalkit environment: fake Relay API, JS sandbox, state checks, scenarios — see `evals/README.md` |
 | `skills/` | agent skills for working **on this repo** — see §12 |

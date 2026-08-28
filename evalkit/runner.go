@@ -206,6 +206,12 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		// Stable per trial, so a trial's own requests share cache affinity
 		// on providers that route by prompt_cache_key.
 		SessionID: fmt.Sprintf("eval-%s-t%d", sc.Name, trial),
+		OnInference: func(trace harness.InferenceTrace) {
+			tr.Inferences = append(tr.Inferences, inferenceResult(trace))
+			if metrics, ok := cfg.Metrics.(observe.InferenceMetrics); ok {
+				metrics.Inference(trace)
+			}
+		},
 	}, budget)
 	if err != nil {
 		return fail("starting session: %v", err)
@@ -215,6 +221,7 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 	facts := &trialFacts{prompt: strings.Join(sc.prompts(), "\n---\n")}
 
 	for _, prompt := range sc.prompts() {
+		turnStarted := time.Now()
 		if err := session.Send(prompt); err != nil {
 			return fail("sending prompt: %v", err)
 		}
@@ -236,6 +243,7 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 			case harness.EventText:
 				turnText = append(turnText, ev.Text)
 			case harness.EventDone:
+				tr.AgentDurationMs += time.Since(turnStarted).Milliseconds()
 				facts.stop = ev.Reason
 				if ev.Usage != nil {
 					tr.Iterations += ev.Usage.Iterations
@@ -244,6 +252,13 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 					tr.OutputTokens += ev.Usage.OutputTokens
 					tr.CacheRead += ev.Usage.CacheRead
 					tr.CacheWrite += ev.Usage.CacheWrite
+					tr.ModelCalls += ev.Usage.ModelCalls
+					tr.ModelFailures += ev.Usage.ModelFailures
+					tr.ModelLatencyMs += ev.Usage.ModelLatencyMs
+					tr.TTFTSamples += ev.Usage.TTFTSamples
+					tr.TTFTTotalMs += ev.Usage.TTFTTotalMs
+					tr.GenerationMs += ev.Usage.GenerationMs
+					tr.TimedOutputTokens += ev.Usage.TimedOutputTokens
 				}
 				break turn
 			}
@@ -258,6 +273,7 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 	facts.inputTokens, facts.cacheRead = tr.InputTokens, tr.CacheRead
 	executedMu.Lock()
 	facts.executed = executed
+	tr.ExecutedCalls = len(executed)
 	executedMu.Unlock()
 
 	tr.Passed = true
@@ -270,6 +286,22 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 	}
 	tr.DurationMs = time.Since(started).Milliseconds()
 	return tr
+}
+
+func inferenceResult(trace harness.InferenceTrace) InferenceResult {
+	out := InferenceResult{
+		Provider: trace.Provider, Attempt: trace.Attempt, Failed: trace.Failed,
+		StopReason: string(trace.StopReason), LatencyMs: trace.Latency.Milliseconds(),
+		GenerationMs: trace.GenerationDuration().Milliseconds(),
+		InputTokens:  trace.Usage.InputTokens, OutputTokens: trace.Usage.OutputTokens,
+		CacheRead: trace.Usage.CacheRead, CacheWrite: trace.Usage.CacheWrite,
+		OutputTokensPerSecond: trace.OutputTokensPerSecond(),
+	}
+	if trace.HasTTFT {
+		ms := trace.TTFT.Milliseconds()
+		out.TTFTMs = &ms
+	}
+	return out
 }
 
 func transcriptEntry(ev harness.Event) TranscriptEntry {

@@ -119,10 +119,12 @@ func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, 
 				// the body carries the same guidance a direct call would get.
 				panic(vm.NewGoError(errors.New(result.Body)))
 			}
-			// JSON results become objects the program can traverse; prose
-			// stays a string.
-			var decoded any
-			if err := json.Unmarshal([]byte(result.Body), &decoded); err == nil {
+			// JSON results become objects the program can traverse; prose stays
+			// a string. Data(...).Plus(...) is common for a structured result
+			// followed by model guidance, so decode its JSON prefix as well. A
+			// create-and-wire program otherwise loses the returned ID and spends
+			// another round trip listing the resource it just created.
+			if decoded, ok := decodeToolResult(result.Body); ok {
 				return vm.ToValue(decoded)
 			}
 			return vm.ToValue(result.Body)
@@ -143,6 +145,19 @@ func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, 
 			"\n\n[Result clipped. Return a smaller value: summarize in the program, do not dump.]"
 	}
 	return harness.Say(body).As("program ran: %d tool calls", calls)
+}
+
+func decodeToolResult(body string) (any, bool) {
+	var decoded any
+	if err := json.Unmarshal([]byte(body), &decoded); err == nil {
+		return decoded, true
+	}
+	if end := strings.Index(body, "\n\n"); end >= 0 {
+		if err := json.Unmarshal([]byte(body[:end]), &decoded); err == nil {
+			return decoded, true
+		}
+	}
+	return nil, false
 }
 
 // programProblem turns an execution failure into something the model can fix.

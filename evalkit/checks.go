@@ -133,7 +133,10 @@ func evaluate(ctx context.Context, c Check, facts *trialFacts, envTrial Trial, j
 			return false, fmt.Sprintf("stopped with %s, wanted %s", facts.stop, c.Is)
 		case "max_tool_calls":
 			n := facts.sessionCallCount()
-			return n <= c.Max, fmt.Sprintf("%d tool calls, limit %d", n, c.Max)
+			return n <= c.Max, fmt.Sprintf("%d model-issued tool calls, limit %d", n, c.Max)
+		case "max_executed_calls":
+			n := len(facts.executed)
+			return n <= c.Max, fmt.Sprintf("%d total executed tool calls, limit %d", n, c.Max)
 		case "cache_hit_above":
 			ratio := cacheHitRate(facts.inputTokens, facts.cacheRead)
 			detail := fmt.Sprintf("cache hit %.0f%% (%d read / %d input), floor %.0f%%",

@@ -41,6 +41,13 @@ type Metrics interface {
 	Tokens(input, output, cacheRead, cacheWrite int)
 }
 
+// InferenceMetrics is the optional provider-performance extension. It stays
+// separate from Metrics so adding inference telemetry does not break hosts
+// that already implement the stable tool/turn/token interface.
+type InferenceMetrics interface {
+	Inference(harness.InferenceTrace)
+}
+
 // NopMetrics discards everything.
 func NopMetrics() Metrics { return nop{} }
 

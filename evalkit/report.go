@@ -53,20 +53,51 @@ type TrialResult struct {
 	// run. Distinct from the agent failing the checks.
 	Error string `json:"error,omitempty"`
 
-	Stop         string `json:"stop,omitempty"`
-	Iterations   int    `json:"iterations"`
-	ToolCalls    int    `json:"tool_calls"`
-	InputTokens  int    `json:"input_tokens"`
-	OutputTokens int    `json:"output_tokens"`
-	CacheRead    int    `json:"cache_read_tokens,omitempty"`
-	CacheWrite   int    `json:"cache_write_tokens,omitempty"`
-	DurationMs   int64  `json:"duration_ms"`
+	Stop       string `json:"stop,omitempty"`
+	Iterations int    `json:"iterations"`
+	ToolCalls  int    `json:"tool_calls"`
+	// ExecutedCalls includes calls made inside code mode. ToolCalls counts
+	// model-issued decisions, while this is the account/API work they caused.
+	ExecutedCalls int `json:"executed_calls,omitempty"`
+	InputTokens   int `json:"input_tokens"`
+	OutputTokens  int `json:"output_tokens"`
+	CacheRead     int `json:"cache_read_tokens,omitempty"`
+	CacheWrite    int `json:"cache_write_tokens,omitempty"`
+	// AgentDurationMs is user-visible turn time. DurationMs includes grading,
+	// including an optional model judge, and measures eval-run throughput.
+	AgentDurationMs   int64             `json:"agent_duration_ms,omitempty"`
+	DurationMs        int64             `json:"duration_ms"`
+	ModelCalls        int               `json:"model_calls,omitempty"`
+	ModelFailures     int               `json:"model_failures,omitempty"`
+	ModelLatencyMs    int64             `json:"model_latency_ms,omitempty"`
+	TTFTSamples       int               `json:"ttft_samples,omitempty"`
+	TTFTTotalMs       int64             `json:"ttft_total_ms,omitempty"`
+	GenerationMs      int64             `json:"generation_ms,omitempty"`
+	TimedOutputTokens int               `json:"timed_output_tokens,omitempty"`
+	Inferences        []InferenceResult `json:"inferences,omitempty"`
 
 	Checks []CheckResult `json:"checks"`
 	Answer string        `json:"answer,omitempty"`
 	// Transcript is the full event stream — the artifact that explains a
 	// failure.
 	Transcript []TranscriptEntry `json:"transcript,omitempty"`
+}
+
+// InferenceResult is one content-free provider timing sample retained in an
+// eval report for percentile analysis.
+type InferenceResult struct {
+	Provider              string  `json:"provider"`
+	Attempt               int     `json:"attempt"`
+	Failed                bool    `json:"failed,omitempty"`
+	StopReason            string  `json:"stop_reason,omitempty"`
+	LatencyMs             int64   `json:"latency_ms"`
+	TTFTMs                *int64  `json:"ttft_ms,omitempty"`
+	GenerationMs          int64   `json:"generation_ms,omitempty"`
+	InputTokens           int     `json:"input_tokens,omitempty"`
+	OutputTokens          int     `json:"output_tokens,omitempty"`
+	CacheRead             int     `json:"cache_read_tokens,omitempty"`
+	CacheWrite            int     `json:"cache_write_tokens,omitempty"`
+	OutputTokensPerSecond float64 `json:"output_tokens_per_second,omitempty"`
 }
 
 // TranscriptEntry is one session event, flattened for JSON.
@@ -202,12 +233,19 @@ func (r *Report) Render(w io.Writer) {
 
 func (r *Report) spend() string {
 	in, out, read, write := r.tokens()
-	var calls int
-	var dur time.Duration
+	var toolCalls, executedCalls, modelCalls, modelFailures, ttftSamples, timedOutput int
+	var modelLatencyMs, ttftMs, generationMs int64
 	for _, sr := range r.Scenarios {
 		for _, t := range sr.Trials {
-			calls += t.ToolCalls
-			dur += time.Duration(t.DurationMs) * time.Millisecond
+			toolCalls += t.ToolCalls
+			executedCalls += t.ExecutedCalls
+			modelCalls += t.ModelCalls
+			modelFailures += t.ModelFailures
+			modelLatencyMs += t.ModelLatencyMs
+			ttftSamples += t.TTFTSamples
+			ttftMs += t.TTFTTotalMs
+			generationMs += t.GenerationMs
+			timedOutput += t.TimedOutputTokens
 		}
 	}
 	cache := "no prompt-cache reads reported"
@@ -215,8 +253,30 @@ func (r *Report) spend() string {
 		cache = fmt.Sprintf("cache hit %.0f%% (%d read / %d written)",
 			r.CacheHitRate*100, read, write)
 	}
-	return fmt.Sprintf("%d input + %d output tokens · %s · %d tool calls · %s model time",
-		in, out, cache, calls, dur.Round(time.Second))
+	latency := "no model calls"
+	if modelCalls > 0 {
+		latency = fmt.Sprintf("%d model calls in %s (avg %s",
+			modelCalls, (time.Duration(modelLatencyMs) * time.Millisecond).Round(time.Millisecond),
+			(time.Duration(modelLatencyMs/int64(modelCalls)) * time.Millisecond).Round(time.Millisecond))
+		if modelFailures > 0 {
+			latency += fmt.Sprintf(", %d failed", modelFailures)
+		}
+		if ttftSamples > 0 {
+			latency += fmt.Sprintf(", TTFT %s",
+				(time.Duration(ttftMs/int64(ttftSamples)) * time.Millisecond).Round(time.Millisecond))
+		}
+		if generationMs > 0 {
+			latency += fmt.Sprintf(", %.1f output tok/s",
+				float64(timedOutput)/(float64(generationMs)/1000))
+		}
+		latency += ")"
+	}
+	toolSpend := fmt.Sprintf("%d model-issued tool calls", toolCalls)
+	if executedCalls > 0 {
+		toolSpend += fmt.Sprintf(" / %d executed", executedCalls)
+	}
+	return fmt.Sprintf("%d input + %d output tokens · %s · %s · %s",
+		in, out, cache, toolSpend, latency)
 }
 
 func trialMarks(trials []TrialResult) string {

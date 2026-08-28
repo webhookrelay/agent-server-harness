@@ -305,6 +305,12 @@ hand gets an accurate description of it for free.
       workspace spill callback and manifest-based retrieval
 - [x] QA path: `evalkit` engine + `evals` environment + `harnesstest`
       conformance suites + `observe` metrics/logging + `agenteval` CLI
+- [x] Offline transcript review (`sessionreview` deterministic findings plus
+      optional tool-less model review; `sessionstore` snapshots and persists
+      evidence-backed heuristic candidates without applying them)
+- [x] Provider-performance telemetry: per-attempt latency and failures, true
+      streamed TTFT for text/reasoning/tool calls, output tokens/sec,
+      Prometheus collectors, eval reports and batched sessionstore persistence
 
 **Phase 3 — depth**
 - [x] Code mode (`tools/codemode`): one goja program, many kit calls — every

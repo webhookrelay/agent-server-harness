@@ -98,8 +98,20 @@ type Response struct {
 	Message    Message
 	StopReason StopReason
 	Usage      Usage
+	// Timing carries measurements only the provider can observe. Total call
+	// latency is measured by the harness; a streaming provider fills TTFT when
+	// it sees the first generated text, reasoning, or tool-call token.
+	Timing Timing
 	// Refusal carries the provider's explanation when StopReason is StopRefusal.
 	Refusal string
+}
+
+// Timing is optional provider-side response timing. HasTTFT distinguishes a
+// real zero from a non-streaming response where time to first token cannot be
+// observed.
+type Timing struct {
+	TTFT    time.Duration
+	HasTTFT bool
 }
 
 // Provider performs inference. Implementations must be safe for concurrent use

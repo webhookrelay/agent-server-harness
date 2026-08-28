@@ -172,6 +172,31 @@ embedder, err := memory.NewOpenAIEmbedder(memory.OpenAIEmbedderConfig{
 memories, err := memory.New(db, embedder)
 ```
 
+Completed conversations can be reviewed without putting analysis on the live
+turn path. Deterministic inspection catches incomplete turns, unresolved tool
+failures or refusals, unchanged retries and missing wrap-ups. An optional second model can
+then assess semantic issues such as unsupported claims or wasteful sequencing:
+
+```go
+transcript, found, err := sessions.Transcript(ctx, conversationID, 200)
+quick := sessionreview.Inspect(transcript)
+_, err = sessions.SaveReview(ctx, conversationID, quick)
+
+semantic, err := sessionreview.ModelReview(ctx, reviewProvider, transcript,
+    sessionreview.ModelOptions{
+        Redact: redactDeploymentSecrets,
+        Criteria: []string{"correctness", "efficient function testing"},
+    })
+_, err = sessions.SaveReview(ctx, conversationID, semantic)
+```
+
+`conversationID` must already be authorized for the tenant, just as it is when
+resuming history. The reviewer receives no tools. Its heuristics are stored as
+candidates with transcript evidence; nothing promotes them into a runtime
+prompt automatically. This keeps transcript mining off the latency-sensitive
+request path and leaves the policy decision with a human or host-controlled
+process.
+
 ```go
 // ── per request ────────────────────────────────────────────────────
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +257,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
     kit = kit.Guarded(guards...)
 
     grant := harness.Assistant
+    recorder := sessions.Recorder(conversationID)
     session, err := harness.NewSession(r.Context(), harness.Setup{
         Provider: provider,
         Kit:      kit,
@@ -240,7 +266,8 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
         History:   history,
         Compact:   &harness.CompactPolicy{ContextTokens: 200_000},
         OnCheckpoint: sessions.Checkpoint(conversationID),
-        OnTurn:       sessions.Hook(conversationID),
+        OnInference:  recorder.Inference,
+        OnTurn:       recorder.Hook(),
         Prompt: harness.BuildPrompt(harness.Brief{
             Grant:     grant,
             Playbooks: guides.Refs(),
@@ -467,8 +494,8 @@ harness.Budget{
 - A read-only question costs 2–4 round trips.
 - Writing and testing a transformation costs 8–15, because the write-run-fix
   loop is a round trip each.
-- The `usage` event reports cumulative tokens per turn if you want to bill or
-  cap on it.
+- The `usage` event reports cumulative tokens, model calls, provider latency,
+  streamed TTFT and post-first-token output throughput per turn.
 
 Lower `-effort` to `medium` for a help widget; keep `high` or `xhigh` for
 function authoring, where a wrong answer costs a support ticket.
@@ -493,6 +520,24 @@ harness.Record(func(ctx context.Context, t harness.Trace) {
 
 `Trace.Summary` is a clipped one-liner. `Call.Args` is deliberately **not** in
 the trace — redact before logging arguments.
+
+**Model latency.** The harness measures every provider attempt, including
+failed attempts that are retried. Streaming providers mark their first text,
+reasoning or tool-call token, so TTFT also covers tool-only agent turns. Total
+latency, TTFT and output tokens/sec are available on `InferenceTrace`, in turn
+`UsageTotals`, and through Prometheus:
+
+- `agent_model_calls_total{provider,outcome}`
+- `agent_model_call_duration_seconds{provider}`
+- `agent_model_ttft_seconds{provider}`
+- `agent_model_output_tokens_per_second{provider}`
+
+For durable telemetry, use one `sessionstore.Recorder` per session as in the
+embedding example. It buffers inference samples and writes them in the existing
+end-of-turn transaction, avoiding a database write between a model response and
+its tool calls. `sessions.Inferences(ctx, conversationID, 500)` returns recent
+samples; the session header holds aggregate sums for dashboard queries. TTFT is
+absent for non-streaming calls rather than being reported as zero.
 
 **Failure modes and what they look like:**
 

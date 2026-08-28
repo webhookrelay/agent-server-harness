@@ -27,6 +27,24 @@ type fakeProvider struct {
 	seen []llm.Request
 }
 
+type timedStreamer struct{}
+
+func (*timedStreamer) Name() string { return "timed-streamer" }
+func (p *timedStreamer) Infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	return p.InferStream(ctx, req, nil)
+}
+func (*timedStreamer) InferStream(_ context.Context, _ llm.Request, onDelta func(string)) (*llm.Response, error) {
+	if onDelta != nil {
+		onDelta("done")
+	}
+	return &llm.Response{
+		Message:    llm.Message{Role: llm.RoleAssistant, Text: "done"},
+		StopReason: llm.StopEndTurn,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 20},
+		Timing:     llm.Timing{HasTTFT: true},
+	}, nil
+}
+
 func (f *fakeProvider) Name() string { return "fake" }
 
 func (f *fakeProvider) Infer(_ context.Context, req llm.Request) (*llm.Response, error) {
@@ -453,6 +471,50 @@ func TestOnTurnReceivesTheFullHistory(t *testing.T) {
 	}
 	if gotHistory[3].Text != "all done" {
 		t.Fatalf("the final assistant message is missing: %+v", gotHistory[3])
+	}
+}
+
+func TestInferenceTelemetryReachesTheHostAndTurnTotals(t *testing.T) {
+	var traces []InferenceTrace
+	var totals UsageTotals
+	events := runTurn(t, Setup{
+		Provider: &timedStreamer{}, Kit: mustKit(t), Grant: Advisor,
+		OnInference: func(trace InferenceTrace) { traces = append(traces, trace) },
+		OnTurn:      func(_ []llm.Message, _ StopCause, got UsageTotals) { totals = got },
+	}, DefaultBudget(), "answer")
+
+	if len(traces) != 1 {
+		t.Fatalf("expected one provider trace, got %d", len(traces))
+	}
+	trace := traces[0]
+	if trace.Provider != "timed-streamer" || trace.Attempt != 1 || trace.Failed {
+		t.Fatalf("provider trace lost identity or outcome: %+v", trace)
+	}
+	if !trace.HasTTFT || trace.Latency < trace.TTFT || trace.Usage.OutputTokens != 20 {
+		t.Fatalf("provider trace lost timing or usage: %+v", trace)
+	}
+	if totals.ModelCalls != 1 || totals.TTFTSamples != 1 || totals.TimedOutputTokens != 20 {
+		t.Fatalf("turn totals lost provider telemetry: %+v", totals)
+	}
+	if got := lastEvent(events).Usage; got == nil || got.ModelCalls != 1 {
+		t.Fatalf("done event lost provider telemetry: %+v", got)
+	}
+}
+
+func TestUsageTotalsDeriveLatencyAndThroughput(t *testing.T) {
+	u := UsageTotals{
+		ModelCalls: 2, ModelLatencyMs: 3000,
+		TTFTSamples: 2, TTFTTotalMs: 400,
+		GenerationMs: 2000, TimedOutputTokens: 100,
+	}
+	if u.AverageModelLatency() != 1500*time.Millisecond {
+		t.Fatalf("wrong average model latency: %s", u.AverageModelLatency())
+	}
+	if ttft, ok := u.AverageTTFT(); !ok || ttft != 200*time.Millisecond {
+		t.Fatalf("wrong average TTFT: %s, %v", ttft, ok)
+	}
+	if u.OutputTokensPerSecond() != 50 {
+		t.Fatalf("wrong output throughput: %.1f", u.OutputTokensPerSecond())
 	}
 }
 

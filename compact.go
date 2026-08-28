@@ -141,7 +141,7 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 		}},
 		MaxTokens: 4096,
 		CacheKey:  s.setup.SessionID,
-	})
+	}, totals)
 	if err != nil {
 		return fmt.Errorf("harness: summarizing for compaction: %w", err)
 	}

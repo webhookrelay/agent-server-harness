@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -53,4 +54,6 @@ func TestStreamAssemblesTheFullTurn(t *testing.T) {
 	require.Equal(t, llm.StopEndTurn, resp.StopReason)
 	require.Equal(t, 12, resp.Usage.InputTokens)
 	require.Equal(t, 3, resp.Usage.OutputTokens)
+	require.True(t, resp.Timing.HasTTFT)
+	require.GreaterOrEqual(t, resp.Timing.TTFT, time.Duration(0))
 }

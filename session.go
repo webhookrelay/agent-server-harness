@@ -106,6 +106,11 @@ type Setup struct {
 	// and treat storage failure as the host's problem to log, not a reason
 	// to interrupt the conversation.
 	OnTurn func(history []llm.Message, cause StopCause, totals UsageTotals)
+	// OnInference observes one provider attempt, including failures later
+	// retried. It receives timing and token counts but no customer content.
+	// Keep it quick; sessionstore.Recorder buffers these and writes them with
+	// the completed turn rather than adding a database write to every step.
+	OnInference func(InferenceTrace)
 	// OnCheckpoint persists in-progress history. It is called synchronously
 	// after every history transition, including before tools execute and after
 	// each individual tool result. Returning an error stops the turn: continuing
@@ -427,7 +432,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			CacheKey:  s.setup.SessionID,
 		}, func(delta string) {
 			s.emit(Event{Type: EventTextDelta, Text: delta, Iteration: iteration})
-		})
+		}, totals)
 		if err != nil {
 			// One overflow may be recovered by compaction; a second means the
 			// conversation cannot be made to fit, and retrying would only
@@ -657,8 +662,8 @@ const maxRetryDelay = 30 * time.Second
 
 // infer calls the provider without streaming — the compaction summarizer's
 // path, and any other internal call whose text nobody watches live.
-func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
-	return s.inferWith(ctx, req, nil)
+func (s *Session) infer(ctx context.Context, req llm.Request, totals *UsageTotals) (*llm.Response, error) {
+	return s.inferWith(ctx, req, nil, totals)
 }
 
 // inferWith calls the provider, retrying failures the provider marked
@@ -666,7 +671,7 @@ func (s *Session) infer(ctx context.Context, req llm.Request) (*llm.Response, er
 // every retry is an event: a host showing a spinner needs to know the turn is
 // waiting on the provider, not stuck. When the provider can stream and a
 // delta consumer is given, text arrives as it generates.
-func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(string)) (*llm.Response, error) {
+func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(string), totals *UsageTotals) (*llm.Response, error) {
 	streamer, canStream := s.setup.Provider.(llm.Streamer)
 	var lastErr error
 	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
@@ -685,11 +690,26 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 		}
 		var resp *llm.Response
 		var err error
+		started := time.Now()
 		if canStream && onDelta != nil {
 			resp, err = streamer.InferStream(ctx, req, onDelta)
 		} else {
 			resp, err = s.setup.Provider.Infer(ctx, req)
 		}
+		trace := InferenceTrace{
+			At: started.UTC(), Provider: s.setup.Provider.Name(), Attempt: attempt + 1,
+			Failed: err != nil, Latency: time.Since(started),
+		}
+		if resp != nil {
+			trace.StopReason = resp.StopReason
+			trace.Usage = resp.Usage
+			trace.HasTTFT = resp.Timing.HasTTFT
+			trace.TTFT = resp.Timing.TTFT
+			if trace.TTFT > trace.Latency {
+				trace.TTFT = trace.Latency
+			}
+		}
+		s.recordInference(trace, totals)
 		if err == nil {
 			return resp, nil
 		}
@@ -699,6 +719,25 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 		}
 	}
 	return nil, fmt.Errorf("inference failed after %d attempts: %w", s.setup.Retries+1, lastErr)
+}
+
+func (s *Session) recordInference(trace InferenceTrace, totals *UsageTotals) {
+	if totals != nil {
+		totals.ModelCalls++
+		totals.ModelLatencyMs += trace.Latency.Milliseconds()
+		if trace.Failed {
+			totals.ModelFailures++
+		}
+		if trace.HasTTFT {
+			totals.TTFTSamples++
+			totals.TTFTTotalMs += trace.TTFT.Milliseconds()
+			totals.GenerationMs += trace.GenerationDuration().Milliseconds()
+			totals.TimedOutputTokens += trace.Usage.OutputTokens
+		}
+	}
+	if s.setup.OnInference != nil {
+		s.setup.OnInference(trace)
+	}
 }
 
 func (s *Session) classifyLoopError(ctx context.Context, err error) StopCause {

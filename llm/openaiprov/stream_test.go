@@ -64,6 +64,25 @@ func TestStreamAssemblesTheFullTurn(t *testing.T) {
 	if resp.Usage.InputTokens != 50 || resp.Usage.CacheRead != 40 {
 		t.Fatalf("usage from the final frame lost: %+v", resp.Usage)
 	}
+	if !resp.Timing.HasTTFT || resp.Timing.TTFT < 0 {
+		t.Fatalf("streaming response lost TTFT: %+v", resp.Timing)
+	}
+}
+
+func TestToolOnlyStreamStillMeasuresTTFT(t *testing.T) {
+	p := sseServer(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"relay_buckets","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	)
+	resp, err := p.InferStream(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Timing.HasTTFT {
+		t.Fatal("tool-call tokens did not start TTFT")
+	}
 }
 
 func TestStreamErrorsAreClassifiedLikeInferErrors(t *testing.T) {

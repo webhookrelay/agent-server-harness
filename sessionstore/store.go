@@ -4,10 +4,12 @@
 //
 //	store, _ := sessionstore.New(db) // the host's own *gorm.DB
 //	history, _, _ := store.History(ctx, sessionID)
+//	recorder := store.Recorder(sessionID)
 //	session, _ := harness.NewSession(ctx, harness.Setup{
 //		History:      history,
 //		OnCheckpoint: store.Checkpoint(sessionID),
-//		OnTurn:       store.Hook(sessionID),
+//		OnInference:  recorder.Inference,
+//		OnTurn:       recorder.Hook(),
 //		...
 //	}, budget)
 //	kit = kit.Guarded(store.Guard(sessionID)) // tool-call analytics, optional
@@ -29,6 +31,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"gorm.io/driver/postgres"
@@ -37,6 +40,7 @@ import (
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/observe"
+	"github.com/webhookrelay/agent-server-harness/sessionreview"
 )
 
 // SessionRecord is one conversation's header row, with running totals a
@@ -52,11 +56,19 @@ type SessionRecord struct {
 	Turns         int
 	LastStopCause string `gorm:"size:32"`
 
-	InputTokens      int
-	OutputTokens     int
-	CacheReadTokens  int
-	CacheWriteTokens int
-	ToolCalls        int
+	InputTokens       int
+	OutputTokens      int
+	CacheReadTokens   int
+	CacheWriteTokens  int
+	ToolCalls         int
+	Iterations        int
+	ModelCalls        int
+	ModelFailures     int
+	ModelLatencyMs    int64
+	TTFTSamples       int
+	TTFTTotalMs       int64
+	GenerationMs      int64
+	TimedOutputTokens int
 }
 
 func (SessionRecord) TableName() string { return "agent_sessions" }
@@ -91,6 +103,49 @@ type ToolCallRecord struct {
 
 func (ToolCallRecord) TableName() string { return "agent_session_tool_calls" }
 
+// InferenceRecord is one provider attempt. It stores timings and counts only,
+// never prompts, responses, tool arguments, or error text.
+type InferenceRecord struct {
+	ID                    uint   `gorm:"primaryKey"`
+	SessionID             string `gorm:"index;size:128"`
+	At                    time.Time
+	Provider              string `gorm:"size:128"`
+	Attempt               int
+	Failed                bool
+	StopReason            string `gorm:"size:32"`
+	LatencyMs             int64
+	TTFTMs                *int64
+	GenerationMs          int64
+	InputTokens           int
+	OutputTokens          int
+	CacheRead             int
+	CacheWrite            int
+	OutputTokensPerSecond float64
+}
+
+func (InferenceRecord) TableName() string { return "agent_session_inferences" }
+
+// ReviewRecord stores one immutable transcript review. Report is JSON because
+// findings evolve as review heuristics improve; Analyzer and FindingCount stay
+// queryable for dashboards without tying the database schema to every field.
+type ReviewRecord struct {
+	ID           uint   `gorm:"primaryKey"`
+	SessionID    string `gorm:"index;size:128"`
+	CreatedAt    time.Time
+	Analyzer     string `gorm:"size:128"`
+	FindingCount int
+	Report       []byte
+}
+
+func (ReviewRecord) TableName() string { return "agent_session_reviews" }
+
+// StoredReview is one decoded review and its storage identity.
+type StoredReview struct {
+	ID        uint
+	CreatedAt time.Time
+	Report    sessionreview.Report
+}
+
 // Store persists sessions. Safe for concurrent use to the extent the
 // underlying *gorm.DB is (it is, over a pooled sql.DB).
 type Store struct {
@@ -101,12 +156,12 @@ type Store struct {
 }
 
 // New wraps an existing *gorm.DB — the nicest handoff for a backend that
-// already has one — and automigrates the three tables.
+// already has one — and automigrates the storage tables.
 func New(db *gorm.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("sessionstore: db is nil")
 	}
-	if err := db.AutoMigrate(&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}); err != nil {
+	if err := db.AutoMigrate(&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}, &InferenceRecord{}, &ReviewRecord{}); err != nil {
 		return nil, fmt.Errorf("sessionstore: automigrate: %w", err)
 	}
 	return &Store{db: db, Log: observe.NopLogger()}, nil
@@ -127,6 +182,11 @@ func OpenPostgres(url string) (*Store, error) {
 // one transaction, so a crash mid-save never leaves a half-written history.
 func (s *Store) SaveTurn(ctx context.Context, id string, history []llm.Message,
 	cause harness.StopCause, totals harness.UsageTotals) error {
+	return s.saveTurn(ctx, id, history, cause, totals, nil)
+}
+
+func (s *Store) saveTurn(ctx context.Context, id string, history []llm.Message,
+	cause harness.StopCause, totals harness.UsageTotals, inferences []InferenceRecord) error {
 	if id == "" {
 		return fmt.Errorf("sessionstore: session id is required")
 	}
@@ -146,11 +206,27 @@ func (s *Store) SaveTurn(ctx context.Context, id string, history []llm.Message,
 		rec.CacheReadTokens += totals.CacheRead
 		rec.CacheWriteTokens += totals.CacheWrite
 		rec.ToolCalls += totals.ToolCalls
+		rec.Iterations += totals.Iterations
+		rec.ModelCalls += totals.ModelCalls
+		rec.ModelFailures += totals.ModelFailures
+		rec.ModelLatencyMs += totals.ModelLatencyMs
+		rec.TTFTSamples += totals.TTFTSamples
+		rec.TTFTTotalMs += totals.TTFTTotalMs
+		rec.GenerationMs += totals.GenerationMs
+		rec.TimedOutputTokens += totals.TimedOutputTokens
 		if err := tx.Save(&rec).Error; err != nil {
 			return err
 		}
 
-		return replaceHistory(tx, id, history)
+		if err := replaceHistory(tx, id, history); err != nil {
+			return err
+		}
+		if len(inferences) > 0 {
+			if err := tx.Create(&inferences).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -212,6 +288,17 @@ func replaceHistory(tx *gorm.DB, id string, history []llm.Message) error {
 // History loads a session's messages, ready for harness.Setup.History. The
 // second return says whether the session exists at all.
 func (s *Store) History(ctx context.Context, id string) ([]llm.Message, bool, error) {
+	out, found, err := s.loadHistory(ctx, id)
+	if err != nil || !found {
+		return out, found, err
+	}
+	return repairHistory(out), true, nil
+}
+
+// loadHistory returns exactly what was stored. History repairs interrupted
+// calls for provider compatibility; transcript review must see the interruption
+// rather than a synthetic result added during load.
+func (s *Store) loadHistory(ctx context.Context, id string) ([]llm.Message, bool, error) {
 	var count int64
 	if err := s.db.WithContext(ctx).Model(&SessionRecord{}).
 		Where("id = ?", id).Count(&count).Error; err != nil {
@@ -220,28 +307,32 @@ func (s *Store) History(ctx context.Context, id string) ([]llm.Message, bool, er
 	if count == 0 {
 		return nil, false, nil
 	}
+	out, err := s.loadMessages(ctx, id)
+	return out, true, err
+}
 
+func (s *Store) loadMessages(ctx context.Context, id string) ([]llm.Message, error) {
 	var rows []MessageRecord
 	if err := s.db.WithContext(ctx).
 		Where("session_id = ?", id).Order("seq asc").Find(&rows).Error; err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	out := make([]llm.Message, 0, len(rows))
 	for _, row := range rows {
 		m := llm.Message{Role: llm.Role(row.Role), Text: row.Text}
 		if len(row.ToolCalls) > 0 {
 			if err := json.Unmarshal(row.ToolCalls, &m.ToolCalls); err != nil {
-				return nil, true, fmt.Errorf("sessionstore: message %d: %w", row.Seq, err)
+				return nil, fmt.Errorf("sessionstore: message %d: %w", row.Seq, err)
 			}
 		}
 		if len(row.ToolResults) > 0 {
 			if err := json.Unmarshal(row.ToolResults, &m.ToolResults); err != nil {
-				return nil, true, fmt.Errorf("sessionstore: message %d: %w", row.Seq, err)
+				return nil, fmt.Errorf("sessionstore: message %d: %w", row.Seq, err)
 			}
 		}
 		out = append(out, m)
 	}
-	return repairHistory(out), true, nil
+	return out, nil
 }
 
 // repairHistory answers any tool call that never got a result. The harness's
@@ -317,6 +408,63 @@ func (s *Store) Hook(id string) func([]llm.Message, harness.StopCause, harness.U
 	}
 }
 
+// Recorder buffers per-inference telemetry and flushes it in the same
+// transaction as the completed turn. Create one per session and wire both
+// callbacks from that same value.
+type Recorder struct {
+	store *Store
+	id    string
+	mu    sync.Mutex
+	rows  []InferenceRecord
+}
+
+// Recorder builds a telemetry recorder for one already-authorized session id.
+func (s *Store) Recorder(id string) *Recorder { return &Recorder{store: s, id: id} }
+
+// Inference adapts to harness.Setup.OnInference. It performs no database I/O.
+func (r *Recorder) Inference(trace harness.InferenceTrace) {
+	row := InferenceRecord{
+		SessionID: r.id, At: trace.At, Provider: trace.Provider, Attempt: trace.Attempt,
+		Failed: trace.Failed, StopReason: string(trace.StopReason),
+		LatencyMs: trace.Latency.Milliseconds(), GenerationMs: trace.GenerationDuration().Milliseconds(),
+		InputTokens: trace.Usage.InputTokens, OutputTokens: trace.Usage.OutputTokens,
+		CacheRead: trace.Usage.CacheRead, CacheWrite: trace.Usage.CacheWrite,
+		OutputTokensPerSecond: trace.OutputTokensPerSecond(),
+	}
+	if row.At.IsZero() {
+		row.At = time.Now().UTC()
+	}
+	if trace.HasTTFT {
+		ms := trace.TTFT.Milliseconds()
+		row.TTFTMs = &ms
+	}
+	r.mu.Lock()
+	r.rows = append(r.rows, row)
+	r.mu.Unlock()
+}
+
+// Hook adapts to harness.Setup.OnTurn and atomically writes the turn plus all
+// inference samples buffered since the previous completed turn.
+func (r *Recorder) Hook() func([]llm.Message, harness.StopCause, harness.UsageTotals) {
+	return func(history []llm.Message, cause harness.StopCause, totals harness.UsageTotals) {
+		r.mu.Lock()
+		rows := append([]InferenceRecord(nil), r.rows...)
+		r.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := r.store.saveTurn(ctx, r.id, history, cause, totals, rows); err != nil {
+			r.store.Log.Error("sessionstore: saving turn with inference telemetry", "session", r.id, "err", err)
+			return
+		}
+		r.mu.Lock()
+		if len(r.rows) >= len(rows) {
+			r.rows = r.rows[len(rows):]
+		}
+		r.mu.Unlock()
+	}
+}
+
 // Guard records every tool call against the session. Compose it like any
 // guard; it never blocks a call on a storage failure.
 func (s *Store) Guard(id string) harness.Guard {
@@ -351,10 +499,124 @@ func (s *Store) ToolCalls(ctx context.Context, id string, limit int) ([]ToolCall
 	if limit <= 0 {
 		limit = 200
 	}
-	var out []ToolCallRecord
+	var newest []ToolCallRecord
 	err := s.db.WithContext(ctx).
-		Where("session_id = ?", id).Order("id asc").Limit(limit).Find(&out).Error
-	return out, err
+		Where("session_id = ?", id).Order("id desc").Limit(limit).Find(&newest).Error
+	for left, right := 0, len(newest)-1; left < right; left, right = left+1, right-1 {
+		newest[left], newest[right] = newest[right], newest[left]
+	}
+	return newest, err
+}
+
+// Inferences lists the most recent provider attempts in chronological order.
+func (s *Store) Inferences(ctx context.Context, id string, limit int) ([]InferenceRecord, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	var newest []InferenceRecord
+	err := s.db.WithContext(ctx).Where("session_id = ?", id).
+		Order("id desc").Limit(limit).Find(&newest).Error
+	for left, right := 0, len(newest)-1; left < right; left, right = left+1, right-1 {
+		newest[left], newest[right] = newest[right], newest[left]
+	}
+	return newest, err
+}
+
+// Transcript loads the latest neutral history and recent queryable tool-call
+// audit rows for an authorized session. callLimit is bounded by ToolCalls and
+// defaults to 200, so review never requires an unbounded analytics query.
+func (s *Store) Transcript(ctx context.Context, id string, callLimit int) (sessionreview.Transcript, bool, error) {
+	var rec SessionRecord
+	err := s.db.WithContext(ctx).Where("id = ?", id).First(&rec).Error
+	if err == gorm.ErrRecordNotFound {
+		return sessionreview.Transcript{}, false, nil
+	}
+	if err != nil {
+		return sessionreview.Transcript{}, true, err
+	}
+	history, err := s.loadMessages(ctx, id)
+	if err != nil {
+		return sessionreview.Transcript{}, true, err
+	}
+	calls, err := s.ToolCalls(ctx, id, callLimit)
+	if err != nil {
+		return sessionreview.Transcript{}, true, err
+	}
+	projected := make([]sessionreview.ToolCall, 0, len(calls))
+	for _, c := range calls {
+		projected = append(projected, sessionreview.ToolCall{
+			Tool: c.Tool, Refused: c.Refused, Failed: c.Failed, Missing: c.Missing,
+			Summary: c.Summary, DurationMs: c.DurationMs,
+		})
+	}
+	return sessionreview.Transcript{
+		ID: id, History: history, ToolCalls: projected,
+		StopCause: harness.StopCause(rec.LastStopCause),
+		Usage: harness.UsageTotals{
+			InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
+			CacheRead: rec.CacheReadTokens, CacheWrite: rec.CacheWriteTokens,
+			Iterations: rec.Iterations, ToolCalls: rec.ToolCalls,
+			ModelCalls: rec.ModelCalls, ModelFailures: rec.ModelFailures,
+			ModelLatencyMs: rec.ModelLatencyMs, TTFTSamples: rec.TTFTSamples,
+			TTFTTotalMs: rec.TTFTTotalMs, GenerationMs: rec.GenerationMs,
+			TimedOutputTokens: rec.TimedOutputTokens,
+		},
+	}, true, nil
+}
+
+// SaveReview persists a report for later comparison and human promotion of
+// useful heuristics. It never changes runtime prompts or memory.
+func (s *Store) SaveReview(ctx context.Context, id string, report sessionreview.Report) (uint, error) {
+	if id == "" {
+		return 0, fmt.Errorf("sessionstore: session id is required")
+	}
+	var count int64
+	if err := s.db.WithContext(ctx).Model(&SessionRecord{}).Where("id = ?", id).Count(&count).Error; err != nil {
+		return 0, err
+	}
+	if count == 0 {
+		return 0, fmt.Errorf("sessionstore: session %q does not exist", id)
+	}
+	if report.SessionID != "" && report.SessionID != id {
+		return 0, fmt.Errorf("sessionstore: review belongs to session %q, not %q", report.SessionID, id)
+	}
+	report.SessionID = id
+	if report.CreatedAt.IsZero() {
+		report.CreatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return 0, fmt.Errorf("sessionstore: encoding review: %w", err)
+	}
+	row := ReviewRecord{
+		SessionID: id, CreatedAt: report.CreatedAt, Analyzer: report.Analyzer,
+		FindingCount: len(report.Findings), Report: raw,
+	}
+	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
+		return 0, err
+	}
+	return row.ID, nil
+}
+
+// Reviews lists a session's newest reviews first.
+func (s *Store) Reviews(ctx context.Context, id string, limit int) ([]StoredReview, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var rows []ReviewRecord
+	if err := s.db.WithContext(ctx).Where("session_id = ?", id).
+		Order("id desc").Limit(limit).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]StoredReview, 0, len(rows))
+	for _, row := range rows {
+		var report sessionreview.Report
+		if err := json.Unmarshal(row.Report, &report); err != nil {
+			return nil, fmt.Errorf("sessionstore: review %d: %w", row.ID, err)
+		}
+		out = append(out, StoredReview{ID: row.ID, CreatedAt: row.CreatedAt, Report: report})
+	}
+	return out, nil
 }
 
 // Delete removes a session and everything under it.
@@ -364,6 +626,12 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 			return err
 		}
 		if err := tx.Where("session_id = ?", id).Delete(&ToolCallRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", id).Delete(&InferenceRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", id).Delete(&ReviewRecord{}).Error; err != nil {
 			return err
 		}
 		return tx.Where("id = ?", id).Delete(&SessionRecord{}).Error

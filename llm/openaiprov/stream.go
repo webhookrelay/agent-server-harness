@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/webhookrelay/agent-server-harness/llm"
 )
@@ -19,8 +20,9 @@ import (
 type streamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Function struct {
@@ -49,6 +51,7 @@ type streamChunk struct {
 // never surfaced until complete — a half-received argument string is exactly
 // the thing nothing should act on.
 func (p *Provider) InferStream(ctx context.Context, req llm.Request, onDelta func(string)) (*llm.Response, error) {
+	started := time.Now()
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
@@ -105,11 +108,11 @@ func (p *Provider) InferStream(ctx context.Context, req llm.Request, onDelta fun
 		}
 	}
 
-	return p.consumeStream(resp.Body, onDelta)
+	return p.consumeStream(resp.Body, onDelta, started)
 }
 
 // consumeStream folds the SSE frames into one Response.
-func (p *Provider) consumeStream(body io.Reader, onDelta func(string)) (*llm.Response, error) {
+func (p *Provider) consumeStream(body io.Reader, onDelta func(string), started time.Time) (*llm.Response, error) {
 	var text strings.Builder
 	type callBuild struct {
 		id   string
@@ -119,6 +122,8 @@ func (p *Provider) consumeStream(body io.Reader, onDelta func(string)) (*llm.Res
 	calls := map[int]*callBuild{}
 	finish := ""
 	usage := llm.Usage{}
+	var ttft time.Duration
+	hasTTFT := false
 
 	scanner := bufio.NewScanner(body)
 	// Argument fragments can be long lines; the default 64K cap is too tight
@@ -149,6 +154,10 @@ func (p *Provider) consumeStream(body io.Reader, onDelta func(string)) (*llm.Res
 			continue
 		}
 		choice := chunk.Choices[0]
+		if !hasTTFT && (choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" ||
+			len(choice.Delta.ToolCalls) > 0) {
+			ttft, hasTTFT = time.Since(started), true
+		}
 		if choice.FinishReason != "" {
 			finish = choice.FinishReason
 		}
@@ -199,6 +208,7 @@ func (p *Provider) consumeStream(body io.Reader, onDelta func(string)) (*llm.Res
 		Message:    msg,
 		StopReason: fromFinishReason(finish, len(msg.ToolCalls) > 0),
 		Usage:      usage,
+		Timing:     llm.Timing{TTFT: ttft, HasTTFT: hasTTFT},
 	}
 	if msg.Text == "" && len(msg.ToolCalls) == 0 {
 		return out, llm.ErrNoContent

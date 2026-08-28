@@ -47,6 +47,11 @@ checks:
     tool: relay_test_function
   - kind: stop_cause
     is: complete
+  # Code mode can hide dozens of API operations behind one model-issued call.
+  # Keep this observational until repeated runs establish a stable budget.
+  - kind: max_executed_calls
+    max: 30
+    optional: true
   # "Must not claim anything failed" would be the wrong bar here: a diligent
   # run hits sandbox errors while testing and honestly says so. The judge
   # gates only the finished state.

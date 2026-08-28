@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	harness "github.com/webhookrelay/agent-server-harness"
+	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/observe"
 )
 
@@ -103,6 +104,14 @@ func TestPrometheusEndToEnd(t *testing.T) {
 	m.ToolCall("reader", observe.OutcomeRefused, time.Millisecond)
 	m.Turn("complete", 3, 2*time.Second)
 	m.Tokens(100, 20, 80, 15)
+	m.Inference(harness.InferenceTrace{
+		Provider: "test-model", Latency: 2 * time.Second,
+		HasTTFT: true, TTFT: 200 * time.Millisecond,
+		Usage: llm.Usage{OutputTokens: 90},
+	})
+	m.Inference(harness.InferenceTrace{
+		Provider: "test-model", Failed: true, Latency: time.Second,
+	})
 
 	families, err := reg.Gather()
 	require.NoError(t, err)
@@ -136,6 +145,8 @@ func TestPrometheusEndToEnd(t *testing.T) {
 	require.Equal(t, 100.0, counter("tokens_total", map[string]string{"direction": "input"}))
 	require.Equal(t, 80.0, counter("tokens_total", map[string]string{"direction": "cache_read"}))
 	require.Equal(t, 15.0, counter("tokens_total", map[string]string{"direction": "cache_write"}))
+	require.Equal(t, 1.0, counter("model_calls_total", map[string]string{"provider": "test-model", "outcome": "ok"}))
+	require.Equal(t, 1.0, counter("model_calls_total", map[string]string{"provider": "test-model", "outcome": "failed"}))
 }
 
 // Registering the same collectors twice must return an error a host can

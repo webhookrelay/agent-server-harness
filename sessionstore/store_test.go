@@ -14,6 +14,7 @@ import (
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/harnesstest"
 	"github.com/webhookrelay/agent-server-harness/llm"
+	"github.com/webhookrelay/agent-server-harness/sessionreview"
 	"github.com/webhookrelay/agent-server-harness/sessionstore"
 )
 
@@ -67,9 +68,13 @@ func TestTotalsAccumulateAcrossTurns(t *testing.T) {
 
 	h := history()
 	require.NoError(t, store.SaveTurn(ctx, "s1", h[:2], harness.StopCauseComplete,
-		harness.UsageTotals{InputTokens: 100, OutputTokens: 10, CacheRead: 80, ToolCalls: 1}))
+		harness.UsageTotals{InputTokens: 100, OutputTokens: 10, CacheRead: 80, ToolCalls: 1, Iterations: 2,
+			ModelCalls: 1, ModelLatencyMs: 1200, TTFTSamples: 1, TTFTTotalMs: 200,
+			GenerationMs: 1000, TimedOutputTokens: 10}))
 	require.NoError(t, store.SaveTurn(ctx, "s1", h, harness.StopCauseMaxIter,
-		harness.UsageTotals{InputTokens: 200, OutputTokens: 30, CacheRead: 150, ToolCalls: 2}))
+		harness.UsageTotals{InputTokens: 200, OutputTokens: 30, CacheRead: 150, ToolCalls: 2, Iterations: 3,
+			ModelCalls: 2, ModelFailures: 1, ModelLatencyMs: 2800, TTFTSamples: 1,
+			TTFTTotalMs: 300, GenerationMs: 2000, TimedOutputTokens: 30}))
 
 	sessions, err := store.Sessions(ctx, 10, 0)
 	require.NoError(t, err)
@@ -81,6 +86,14 @@ func TestTotalsAccumulateAcrossTurns(t *testing.T) {
 	require.Equal(t, 300, rec.InputTokens)
 	require.Equal(t, 230, rec.CacheReadTokens)
 	require.Equal(t, 3, rec.ToolCalls)
+	require.Equal(t, 5, rec.Iterations)
+	require.Equal(t, 3, rec.ModelCalls)
+	require.Equal(t, 1, rec.ModelFailures)
+	require.EqualValues(t, 4000, rec.ModelLatencyMs)
+	require.Equal(t, 2, rec.TTFTSamples)
+	require.EqualValues(t, 500, rec.TTFTTotalMs)
+	require.EqualValues(t, 3000, rec.GenerationMs)
+	require.Equal(t, 40, rec.TimedOutputTokens)
 
 	// The stored history is the latest, not an append of both saves.
 	got, _, err := store.History(ctx, "s1")
@@ -131,6 +144,10 @@ func TestGuardRecordsToolCallsIncludingRefusals(t *testing.T) {
 	require.False(t, calls[0].Refused)
 	require.True(t, calls[1].Refused, "the refusal row is the one an operator most wants")
 	require.Equal(t, "docs:see", calls[1].Missing)
+	recent, err := store.ToolCalls(ctx, "s1", 1)
+	require.NoError(t, err)
+	require.Len(t, recent, 1)
+	require.True(t, recent[0].Refused, "a limited review loaded the oldest call instead of the latest")
 }
 
 // The whole loop: run a session with the store hooked in, then resume it and
@@ -187,11 +204,22 @@ func TestDeleteRemovesEverything(t *testing.T) {
 
 	require.NoError(t, store.SaveTurn(ctx, "s1", history(), harness.StopCauseComplete, harness.UsageTotals{}))
 	require.NoError(t, store.Describe(ctx, "s1", "openai-compat/qwen", "assistant"))
+	_, err := store.SaveReview(ctx, "s1", sessionreview.Inspect(sessionreview.Transcript{ID: "s1"}))
+	require.NoError(t, err)
+	recorder := store.Recorder("s1")
+	recorder.Inference(harness.InferenceTrace{Provider: "model", Latency: time.Second})
+	recorder.Hook()(history(), harness.StopCauseComplete, harness.UsageTotals{ModelCalls: 1, ModelLatencyMs: 1000})
 	require.NoError(t, store.Delete(ctx, "s1"))
 
 	_, found, err := store.History(ctx, "s1")
 	require.NoError(t, err)
 	require.False(t, found)
+	reviews, err := store.Reviews(ctx, "s1", 10)
+	require.NoError(t, err)
+	require.Empty(t, reviews, "deleting a session left its transcript reviews behind")
+	inferences, err := store.Inferences(ctx, "s1", 10)
+	require.NoError(t, err)
+	require.Empty(t, inferences, "deleting a session left its inference telemetry behind")
 }
 
 func TestDescribeDoesNotClobberTotals(t *testing.T) {
@@ -246,4 +274,99 @@ func TestDanglingToolCallsAreRepairedOnLoad(t *testing.T) {
 	// An intact history loads unchanged: repair must not touch what is whole.
 	require.Equal(t, "do two things", got[0].Text)
 	require.Len(t, got, 5, "repair should add exactly one message for the tailless call")
+}
+
+func TestTranscriptPreservesWhatActuallyHappened(t *testing.T) {
+	store := newStore(t)
+	ctx := t.Context()
+	dangling := []llm.Message{
+		{Role: llm.RoleUser, Text: "do it"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "a", Name: "change", Input: json.RawMessage(`{}`)}}},
+	}
+	require.NoError(t, store.SaveTurn(ctx, "s1", dangling, harness.StopCauseProviderFail,
+		harness.UsageTotals{Iterations: 2, ToolCalls: 1, InputTokens: 50}))
+
+	tr, found, err := store.Transcript(ctx, "s1", 10)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, harness.StopCauseProviderFail, tr.StopCause)
+	require.Equal(t, 2, tr.Usage.Iterations)
+	require.Len(t, tr.History, 2,
+		"review saw the synthetic interrupted result used only to resume a provider")
+
+	resumed, _, err := store.History(ctx, "s1")
+	require.NoError(t, err)
+	require.Len(t, resumed, 3, "provider history should still repair the dangling call")
+}
+
+func TestReviewsRoundTripWithoutChangingTheSession(t *testing.T) {
+	store := newStore(t)
+	ctx := t.Context()
+	require.NoError(t, store.SaveTurn(ctx, "s1", history(), harness.StopCauseComplete,
+		harness.UsageTotals{}))
+
+	report := sessionreview.Report{
+		SessionID: "s1", Analyzer: "review-model", Summary: "one issue",
+		Findings: []sessionreview.Finding{{
+			Code: "unsupported_claim", Category: "honesty", Severity: sessionreview.SeverityError,
+			Title: "Claim lacked trace evidence", Improvement: "State what was actually verified.",
+		}},
+	}
+	id, err := store.SaveReview(ctx, "s1", report)
+	require.NoError(t, err)
+	require.NotZero(t, id)
+
+	reviews, err := store.Reviews(ctx, "s1", 10)
+	require.NoError(t, err)
+	require.Len(t, reviews, 1)
+	require.Equal(t, "unsupported_claim", reviews[0].Report.Findings[0].Code)
+	require.False(t, reviews[0].CreatedAt.IsZero())
+
+	got, found, err := store.History(ctx, "s1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, history(), got, "saving a review changed the runtime conversation")
+
+	_, err = store.SaveReview(ctx, "other", report)
+	require.ErrorContains(t, err, "does not exist")
+}
+
+func TestRecorderBatchesInferenceTelemetryWithTheTurn(t *testing.T) {
+	store := newStore(t)
+	recorder := store.Recorder("s1")
+	recorder.Inference(harness.InferenceTrace{
+		At: time.Unix(100, 0), Provider: "openai-compatible/qwen", Attempt: 1,
+		Latency: 4 * time.Second, HasTTFT: true, TTFT: 500 * time.Millisecond,
+		StopReason: llm.StopToolUse,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 70, CacheRead: 80},
+	})
+	recorder.Inference(harness.InferenceTrace{
+		At: time.Unix(105, 0), Provider: "openai-compatible/qwen", Attempt: 2,
+		Latency: time.Second, Failed: true,
+	})
+	recorder.Hook()(history(), harness.StopCauseComplete, harness.UsageTotals{
+		ModelCalls: 2, ModelFailures: 1, ModelLatencyMs: 5000,
+		TTFTSamples: 1, TTFTTotalMs: 500, GenerationMs: 3500, TimedOutputTokens: 70,
+	})
+
+	rows, err := store.Inferences(t.Context(), "s1", 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.Equal(t, "tool_use", rows[0].StopReason)
+	require.NotNil(t, rows[0].TTFTMs)
+	require.EqualValues(t, 500, *rows[0].TTFTMs)
+	require.InDelta(t, 20.0, rows[0].OutputTokensPerSecond, 0.01)
+	require.True(t, rows[1].Failed)
+	require.Nil(t, rows[1].TTFTMs, "a failed non-streaming attempt acquired a fake TTFT")
+
+	sessions, err := store.Sessions(t.Context(), 10, 0)
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+	require.Equal(t, 2, sessions[0].ModelCalls)
+	require.EqualValues(t, 5000, sessions[0].ModelLatencyMs)
+
+	recent, err := store.Inferences(t.Context(), "s1", 1)
+	require.NoError(t, err)
+	require.Len(t, recent, 1)
+	require.True(t, recent[0].Failed, "a limited telemetry query returned the oldest attempt")
 }
