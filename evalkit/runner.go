@@ -149,6 +149,22 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 	if err != nil {
 		return fail("assembling kit: %v", err)
 	}
+	// The kit-level capture feeds tool_called checks: it sees every call
+	// that executed, including ones a code-mode program made, which never
+	// surface as session events.
+	var executedMu sync.Mutex
+	var executed []executedCall
+	kit = kit.Guarded(func(next harness.Runner) harness.Runner {
+		return func(ctx context.Context, call harness.Call) harness.Output {
+			out := next(ctx, call)
+			executedMu.Lock()
+			executed = append(executed, executedCall{
+				Tool: call.Tool, Args: append([]byte(nil), call.Args...),
+			})
+			executedMu.Unlock()
+			return out
+		}
+	})
 	recordTurn := func(harness.Event) {}
 	if cfg.Metrics != nil {
 		kit = kit.Guarded(observe.Guard(cfg.Metrics))
@@ -235,6 +251,9 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 	tr.Stop = string(facts.stop)
 	tr.Answer = facts.answer
 	facts.inputTokens, facts.cacheRead = tr.InputTokens, tr.CacheRead
+	executedMu.Lock()
+	facts.executed = executed
+	executedMu.Unlock()
 
 	tr.Passed = true
 	for _, c := range sc.Checks {

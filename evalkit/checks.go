@@ -24,13 +24,24 @@ type CheckResult struct {
 // the stop cause. Environment checks see their own state instead.
 type trialFacts struct {
 	events []harness.Event
-	answer string
-	stop   harness.StopCause
+	// executed is the kit-level record: every call that ran, at any depth —
+	// including calls a code-mode program made, which never surface as
+	// session events. tool_called checks read this, because "did the agent
+	// use the capability" must not depend on the calling convention.
+	executed []executedCall
+	answer   string
+	stop     harness.StopCause
 	// scenario prompt, for the judge's context
 	prompt string
 	// token totals across the whole trial, for cache_hit_above
 	inputTokens int
 	cacheRead   int
+}
+
+// executedCall is one call that actually went through the kit.
+type executedCall struct {
+	Tool string
+	Args []byte
 }
 
 // actionLog renders the trial's tool activity for the judge: call arguments
@@ -63,14 +74,26 @@ func (t *trialFacts) actionLog() string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (t *trialFacts) toolCalls(name string) []harness.Event {
-	var out []harness.Event
-	for _, ev := range t.events {
-		if ev.Type == harness.EventToolCall && (name == "" || ev.Tool == name) {
-			out = append(out, ev)
+func (t *trialFacts) toolCalls(name string) []executedCall {
+	var out []executedCall
+	for _, c := range t.executed {
+		if name == "" || c.Tool == name {
+			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// sessionCallCount counts model-issued calls only — the loop-efficiency
+// number max_tool_calls bounds. A ten-call program is one model decision.
+func (t *trialFacts) sessionCallCount() int {
+	n := 0
+	for _, ev := range t.events {
+		if ev.Type == harness.EventToolCall {
+			n++
+		}
+	}
+	return n
 }
 
 // evaluate grades one check: generic kinds here, everything else via the
@@ -109,7 +132,7 @@ func evaluate(ctx context.Context, c Check, facts *trialFacts, envTrial Trial, j
 			}
 			return false, fmt.Sprintf("stopped with %s, wanted %s", facts.stop, c.Is)
 		case "max_tool_calls":
-			n := len(facts.toolCalls(""))
+			n := facts.sessionCallCount()
 			return n <= c.Max, fmt.Sprintf("%d tool calls, limit %d", n, c.Max)
 		case "cache_hit_above":
 			ratio := cacheHitRate(facts.inputTokens, facts.cacheRead)
@@ -144,8 +167,8 @@ func checkToolCalled(c Check, facts *trialFacts) (bool, string) {
 	if err != nil {
 		return false, "bad args_match: " + err.Error()
 	}
-	for _, ev := range calls {
-		if re.Match(ev.Input) {
+	for _, call := range calls {
+		if re.Match(call.Args) {
 			return true, fmt.Sprintf("%s called with args matching %s", c.Tool, c.ArgsMatch)
 		}
 	}

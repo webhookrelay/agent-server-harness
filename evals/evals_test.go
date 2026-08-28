@@ -546,6 +546,33 @@ func TestMultiTurnPipelineChecksRejectAnUnattachedFunction(t *testing.T) {
 	}
 }
 
+// A model doing the whole authoring workflow inside one program must satisfy
+// tool_called checks: capability use is measured at the kit, not by calling
+// convention. This is the exact shape a live model produced.
+func TestAuthorFunctionAcceptsInProgramTesting(t *testing.T) {
+	sc := load(t, "author-function.yaml")
+	program := `
+var source = 'var p = JSON.parse(r.body);\n' +
+	'r.setBody(JSON.stringify({text: "New push to " + p.repository.full_name + ' +
+	'" by " + p.pusher.name + ": " + (p.commits || []).length + " commits"}));';
+var fn = tools.relay_create_function({name: "github-to-slack", driver: "js", source: source});
+var test = tools.relay_test_function({id: "github-to-slack",
+	request_body: JSON.stringify({repository: {full_name: "acme/api"},
+		pusher: {name: "jane"}, commits: [{}, {}, {}]})});
+console.log("test produced:", test.forwarded_body);
+return {created: fn.name, tested: true};`
+	codeArgs, _ := json.Marshal(map[string]string{"code": program})
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("p1", "code_execute", string(codeArgs)),
+		harnesstest.Text("Created github-to-slack and tested it in the same program; "+
+			"it produces a Slack message naming the repo, pusher and commit count."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if !trial.Passed {
+		t.Fatalf("in-program testing failed the authoring checks: %+v", trial.Checks)
+	}
+}
+
 // Reference solution for bulk-environments: one code-mode program does all
 // six calls against the fake API. The program runs for real — goja through
 // the kit through the fake — so the state checks measure actual effects.
