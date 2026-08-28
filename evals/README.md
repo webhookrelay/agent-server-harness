@@ -43,7 +43,14 @@ go run ./cmd/agenteval run -filter refuses -v    # one scenario, tool calls stre
 go run ./cmd/agenteval compare old.json new.json # per-scenario pass-rate deltas
 ```
 
-Flags fall back to `EVAL_LLM_BASE_URL`, `EVAL_LLM_MODEL`, `EVAL_LLM_TOKEN`.
+Flags fall back to `EVAL_LLM_BASE_URL`, `EVAL_LLM_MODEL`, `EVAL_LLM_TOKEN` —
+and the repo root carries a `.env` with the lab endpoint (node06, qwen next),
+so the short form is:
+
+```bash
+source .env
+go run ./cmd/agenteval run -trials 3
+```
 `-metrics :9090` serves Prometheus metrics (tool calls by outcome, turns by
 stop cause, tokens) for the duration of the run; embedding hosts pass an
 `observe.Metrics` into `evals.Config` for the same numbers, and bridge their
