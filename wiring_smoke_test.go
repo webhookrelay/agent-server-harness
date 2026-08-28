@@ -5,11 +5,17 @@ import (
 	"os"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	webhookrelay "github.com/webhookrelay/webhookrelay-go"
+	"gorm.io/gorm"
 
 	harness "github.com/webhookrelay/agent-server-harness"
+	"github.com/webhookrelay/agent-server-harness/harnesstest"
+	"github.com/webhookrelay/agent-server-harness/memory"
 	"github.com/webhookrelay/agent-server-harness/playbooks"
+	"github.com/webhookrelay/agent-server-harness/subagents"
 	docstools "github.com/webhookrelay/agent-server-harness/tools/docs"
+	knowledgetools "github.com/webhookrelay/agent-server-harness/tools/knowledge"
 	relaytools "github.com/webhookrelay/agent-server-harness/tools/relay"
 	webtools "github.com/webhookrelay/agent-server-harness/tools/web"
 	"github.com/webhookrelay/agent-server-harness/workspace"
@@ -28,16 +34,51 @@ func fullKit(t *testing.T) (*harness.Kit, *playbooks.Set) {
 			set = loaded
 		}
 	}
+	knowledge, err := knowledgetools.New(knowledgetools.Options{Sources: []knowledgetools.Source{{
+		Name: "webhookrelay", IndexURL: "https://webhookrelay.com/llms.txt",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	memories, err := memory.New(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memoryTools, err := memories.Tools("test-tenant", memory.Options{Destructive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	kit, err := harness.NewKit(
+	baseKit, err := harness.NewKit(
 		relaytools.Tools(api, relaytools.Options{Destructive: true}),
 		docstools.Tools(docstools.Options{}),
+		knowledge.Tools(),
+		memoryTools,
 		webtools.Tools(webtools.Options{ExaAPIKey: "test"}),
 		workspace.Tools(workspace.New(workspace.Limits{})),
 		set.Tools(),
 	)
 	if err != nil {
 		t.Fatalf("assembling the full kit: %v", err)
+	}
+	children, err := subagents.New(subagents.Config{
+		Provider: harnesstest.Script(),
+		Kit:      baseKit,
+		Ceiling:  subagents.DefaultResearchGrant,
+		Prompt: func(grant harness.Grant) string {
+			return harness.BuildPrompt(harness.Brief{Grant: grant, Extra: subagents.ChildPrompt})
+		},
+	})
+	if err != nil {
+		t.Fatalf("assembling sub-agents: %v", err)
+	}
+	kit, err := harness.NewKit(baseKit.Tools(), children.Tools())
+	if err != nil {
+		t.Fatalf("assembling the parent kit: %v", err)
 	}
 	return kit, set
 }

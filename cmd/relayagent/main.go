@@ -26,7 +26,9 @@ import (
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/llm/anthropicprov"
 	"github.com/webhookrelay/agent-server-harness/playbooks"
+	"github.com/webhookrelay/agent-server-harness/subagents"
 	docstools "github.com/webhookrelay/agent-server-harness/tools/docs"
+	knowledgetools "github.com/webhookrelay/agent-server-harness/tools/knowledge"
 	relaytools "github.com/webhookrelay/agent-server-harness/tools/relay"
 	webtools "github.com/webhookrelay/agent-server-harness/tools/web"
 	"github.com/webhookrelay/agent-server-harness/workspace"
@@ -114,6 +116,8 @@ type options struct {
 	verbose     bool
 	steps       int
 	timeout     time.Duration
+	contextSize int
+	identity    string
 }
 
 func (o *options) bind(fs *flag.FlagSet) {
@@ -126,6 +130,8 @@ func (o *options) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&o.verbose, "v", false, "log every tool call to stderr")
 	fs.IntVar(&o.steps, "steps", 24, "maximum model round trips per turn")
 	fs.DurationVar(&o.timeout, "timeout", 5*time.Minute, "wall-clock limit for one turn")
+	fs.IntVar(&o.contextSize, "context-window", 200_000, "model context window in tokens for compaction; 0 disables")
+	fs.StringVar(&o.identity, "identity", "", "trusted identity.md/soul.md file loaded by the host")
 }
 
 // fileList collects repeated -file flags.
@@ -139,20 +145,28 @@ func (f *fileList) Set(v string) error {
 
 // agent is everything one session needs, assembled once.
 type agent struct {
-	provider llm.Provider
-	kit      *harness.Kit
-	grant    harness.Grant
-	prompt   string
-	notes    *workspace.Workspace
-	guides   *playbooks.Set
-	logger   *slog.Logger
-	budget   harness.Budget
+	provider    llm.Provider
+	kit         *harness.Kit
+	grant       harness.Grant
+	prompt      string
+	notes       *workspace.Workspace
+	guides      *playbooks.Set
+	logger      *slog.Logger
+	budget      harness.Budget
+	contextSize int
+	knowledge   *knowledgetools.Catalog
 }
 
 // build assembles the agent. This is the function to copy when embedding: the
 // order is deliberate, and the Webhook Relay client is built last so it is
 // obvious that the account key is the only thing binding the agent to a tenant.
 func build(o *options) (*agent, error) {
+	return buildWithKnowledge(o, nil)
+}
+
+// buildWithKnowledge lets the HTTP host rebuild tenant/session-scoped pieces
+// while retaining the process-scoped, bounded documentation cache.
+func buildWithKnowledge(o *options, knowledge *knowledgetools.Catalog) (*agent, error) {
 	grant, err := harness.GrantByName(o.grant)
 	if err != nil {
 		return nil, err
@@ -172,6 +186,15 @@ func build(o *options) (*agent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("loading playbooks: %w", err)
 		}
+	}
+	identity := "You are Webhook Relay's product agent. Use the webhookrelay knowledge " +
+		"source for current product information and link only to pages you have read."
+	if o.identity != "" {
+		body, readErr := os.ReadFile(o.identity)
+		if readErr != nil {
+			return nil, fmt.Errorf("loading identity: %w", readErr)
+		}
+		identity = string(body)
 	}
 
 	// Likewise for -file. The CLI reads the file with the operator's own
@@ -195,38 +218,90 @@ func build(o *options) (*agent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("building the Webhook Relay client: %w", err)
 	}
+	if knowledge == nil {
+		knowledge, err = knowledgetools.New(knowledgetools.Options{Sources: []knowledgetools.Source{{
+			Name: "webhookrelay", IndexURL: "https://webhookrelay.com/llms.txt",
+		}}})
+		if err != nil {
+			return nil, fmt.Errorf("building the knowledge catalog: %w", err)
+		}
+	}
 
-	kit, err := harness.NewKit(
+	provider := anthropicprov.New(anthropicprov.Config{
+		Model: o.model, Effort: o.effort, Timeout: o.timeout,
+	})
+	baseKit, err := harness.NewKit(
 		relaytools.Tools(api, relaytools.Options{Destructive: o.destructive}),
 		docstools.Tools(docstools.Options{}),
+		knowledge.Tools(),
 		webtools.Tools(webtools.Options{ExaAPIKey: os.Getenv("EXA_API_KEY")}),
 		workspace.Tools(notes),
 		set.Tools(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("assembling the tool kit: %w", err)
+		return nil, fmt.Errorf("assembling the child tool kit: %w", err)
 	}
 
-	kit = kit.Guarded(
-		harness.LimitDuration(30*time.Second),
+	spill := workspace.NewOutputSpill(notes)
+	toolTimeout := o.timeout
+	if toolTimeout <= 0 || toolTimeout > 2*time.Minute {
+		toolTimeout = 2 * time.Minute
+	}
+	var compact *harness.CompactPolicy
+	if o.contextSize > 0 {
+		compact = &harness.CompactPolicy{ContextTokens: o.contextSize}
+	}
+	guards := []harness.Guard{
+		harness.LimitDuration(toolTimeout),
+		harness.LimitOutput(48<<10, spill.Save),
 		harness.Record(func(_ context.Context, t harness.Trace) {
 			logger.Info("tool call",
 				"tool", t.Tool, "needs", t.Needs.String(), "grant", t.Grant,
 				"refused", t.Refused, "failed", t.Failed,
 				"ms", t.Duration.Milliseconds(), "result", t.Summary)
 		}),
-	)
+	}
+	baseKit = baseKit.Guarded(guards...)
+	childSteps := o.steps
+	if childSteps <= 0 || childSteps > 8 {
+		childSteps = 8
+	}
+	children, err := subagents.New(subagents.Config{
+		Provider: provider,
+		Kit:      baseKit,
+		Ceiling:  subagents.DefaultResearchGrant,
+		Prompt: func(childGrant harness.Grant) string {
+			return harness.BuildPrompt(harness.Brief{
+				Grant: childGrant, Playbooks: set.Refs(), Identity: identity,
+				Extra: subagents.ChildPrompt,
+			})
+		},
+		Budget: harness.Budget{
+			MaxIterations: childSteps,
+			MaxTokens:     100_000,
+			TurnTimeout:   toolTimeout,
+		},
+		Logger:  logger,
+		Compact: compact,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("assembling sub-agents: %w", err)
+	}
+	kit, err := harness.NewKit(baseKit.Tools(), children.Tools())
+	if err != nil {
+		return nil, fmt.Errorf("assembling the parent tool kit: %w", err)
+	}
+	kit = kit.Guarded(guards...)
 
 	return &agent{
-		provider: anthropicprov.New(anthropicprov.Config{
-			Model: o.model, Effort: o.effort, Timeout: o.timeout,
-		}),
-		kit:   kit,
-		grant: grant,
+		provider: provider,
+		kit:      kit,
+		grant:    grant,
 		prompt: harness.BuildPrompt(harness.Brief{
 			Grant:     grant,
 			Playbooks: set.Refs(),
 			Workspace: true,
+			Identity:  identity,
 		}),
 		notes:  notes,
 		guides: set,
@@ -235,16 +310,23 @@ func build(o *options) (*agent, error) {
 			MaxIterations: o.steps,
 			TurnTimeout:   o.timeout,
 		},
+		contextSize: o.contextSize,
+		knowledge:   knowledge,
 	}, nil
 }
 
 func (a *agent) setup() harness.Setup {
+	var compact *harness.CompactPolicy
+	if a.contextSize > 0 {
+		compact = &harness.CompactPolicy{ContextTokens: a.contextSize}
+	}
 	return harness.Setup{
 		Provider: a.provider,
 		Kit:      a.kit,
 		Grant:    a.grant,
 		Prompt:   a.prompt,
 		Logger:   a.logger,
+		Compact:  compact,
 	}
 }
 

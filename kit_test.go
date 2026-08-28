@@ -99,6 +99,12 @@ func TestPlusDoesNotMutateReceiver(t *testing.T) {
 	if Advisor.Permits(Need(DomainRouting, Change)) {
 		t.Fatal("the Advisor preset was mutated by an earlier test")
 	}
+	if Advisor.Permits(Need(DomainAgents, Run)) {
+		t.Fatal("Advisor can spend model calls on child sessions")
+	}
+	if !Assistant.Permits(Need(DomainAgents, Run)) {
+		t.Fatal("Assistant cannot run bounded child sessions")
+	}
 }
 
 func TestMinusRemovesAccess(t *testing.T) {
