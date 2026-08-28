@@ -286,7 +286,9 @@ hand gets an accurate description of it for free.
       eval suite against the lab qwen/glm endpoints)
 - [x] Persist sessions so a conversation survives a process restart
       (`sessionstore/`: gorm-backed, `Setup.History` + `Setup.OnTurn`)
-- [ ] Cut a `webhookrelay-go` release and drop the `replace` directive
+- [x] Cut a `webhookrelay-go` release and drop the `replace` directive
+      (v0.6.0: crons, webhook logs, bearer auth, plus `WithContext`,
+      `InvokeFunction` name resolution and `WithRateLimit` from PR #10)
 
 **Phase 2.5 — loop quality (from the opencode architecture review)**
 - [x] Doom-loop interruption (`Budget.MaxRepeats`)

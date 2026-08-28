@@ -207,7 +207,6 @@ Carried deliberately, listed in `PLAN.md` §11 with the phase that resolves them
 - Streaming is implemented in `openaiprov` only; `anthropicprov` still
   collects a full turn before the loop sees it.
 - Scopes are argument-blind — a guard can inspect `Call.Args`, and none does.
-- `webhookrelay-go` methods take no context; `await` in `tools/relay/client.go`
-  bridges it and leaks the request until the client timeout.
-- `go.mod` carries a `replace` to a local SDK checkout for schedules and
-  delivery logs. Cut a tag and drop it.
+- `tools/relay` still routes calls through the `await` shim in `client.go`.
+  The SDK's `WithContext` (v0.6.0) makes it deletable: switch each tool to
+  `api.WithContext(ctx).X(...)` and the leaked-request caveat goes with it.

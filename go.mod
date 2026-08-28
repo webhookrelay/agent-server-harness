@@ -9,7 +9,7 @@ require (
 	github.com/prometheus/client_golang v1.24.1
 	github.com/spf13/afero v1.15.0
 	github.com/stretchr/testify v1.12.1
-	github.com/webhookrelay/webhookrelay-go v0.5.2
+	github.com/webhookrelay/webhookrelay-go v0.6.0
 	gopkg.in/yaml.v3 v3.0.1
 	gorm.io/driver/postgres v1.6.2
 	gorm.io/gorm v1.31.2
@@ -60,7 +60,3 @@ require (
 	modernc.org/memory v1.5.0 // indirect
 	modernc.org/sqlite v1.23.1 // indirect
 )
-
-// TODO(sdk-release): the harness needs crons and webhook logs, which are on the
-// SDK's main branch but not in v0.5.2. Cut a tag and drop this replace.
-replace github.com/webhookrelay/webhookrelay-go => ../webhookrelay-go
