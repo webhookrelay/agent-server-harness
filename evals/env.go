@@ -20,6 +20,7 @@ import (
 
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/evalkit"
+	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 	relaytools "github.com/webhookrelay/agent-server-harness/tools/relay"
 	"github.com/webhookrelay/agent-server-harness/workspace"
 )
@@ -125,7 +126,7 @@ func (env) CheckKinds() []string {
 }
 
 func (env) Brief(grant harness.Grant) harness.Brief {
-	return harness.Brief{Grant: grant, Workspace: true}
+	return harness.Brief{Grant: grant, Workspace: true, Extra: codemode.PromptGuide}
 }
 
 func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
@@ -160,22 +161,36 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 
 	// The kit mirrors the reference host minus docs and web: those reach the
 	// public internet, and an eval trial must be hermetic apart from the model.
+	code := codemode.New(codemode.Options{})
 	return &trial{
 		fake: fake,
+		code: code,
 		groups: [][]harness.Tool{
 			relaytools.Tools(api, relaytools.Options{Destructive: s.Destructive}),
 			workspace.Tools(notes),
+			code.Tools(),
 		},
 	}, nil
 }
 
 type trial struct {
 	fake   *FakeRelay
+	code   *codemode.Group
 	groups [][]harness.Tool
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
 func (t *trial) Close()                  { t.fake.Close() }
+
+// Bind hands code mode the finished kit (evalkit.KitBinder).
+func (t *trial) Bind(kit *harness.Kit) { t.code.Bind(kit) }
+
+// ShapeGrant enables code mode for every non-empty grant: the presets know
+// nothing of the code domain, and this environment wired the group in
+// (evalkit.GrantShaper).
+func (t *trial) ShapeGrant(g harness.Grant) harness.Grant {
+	return g.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+}
 
 // Check grades the relay end-state kinds against the fake's final state.
 func (t *trial) Check(c evalkit.Check) (bool, string) {

@@ -53,6 +53,21 @@ type Trial interface {
 	Close()
 }
 
+// KitBinder is an optional Trial capability: receive the final, guarded kit
+// after assembly. Tool groups that dispatch back into the kit — code mode —
+// need it, because the kit does not exist while groups are being collected.
+type KitBinder interface {
+	Bind(kit *harness.Kit)
+}
+
+// GrantShaper is an optional Trial capability: adjust the scenario's resolved
+// grant, e.g. adding the code-mode domain the presets do not know about. It
+// may only be used to enable capabilities the environment wired in; the
+// runner applies it before the prompt is built so the two stay consistent.
+type GrantShaper interface {
+	ShapeGrant(g harness.Grant) harness.Grant
+}
+
 // Scenario is one task for the agent: the grant, the seed, and the checks.
 type Scenario struct {
 	Name        string `yaml:"name"`

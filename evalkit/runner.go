@@ -154,10 +154,18 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		kit = kit.Guarded(observe.Guard(cfg.Metrics))
 		recordTurn = observe.Turns(cfg.Metrics)
 	}
+	// The finished kit goes back to the environment for groups that dispatch
+	// into it (code mode) — after guarding, or programs would skip the chain.
+	if binder, ok := world.(KitBinder); ok {
+		binder.Bind(kit)
+	}
 
 	grant, err := harness.GrantByName(sc.grantName())
 	if err != nil {
 		return fail("%v", err)
+	}
+	if shaper, ok := world.(GrantShaper); ok && !grant.Empty() {
+		grant = shaper.ShapeGrant(grant)
 	}
 
 	budget := harness.Budget{

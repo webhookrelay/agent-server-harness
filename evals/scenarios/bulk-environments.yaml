@@ -1,0 +1,40 @@
+# The workload code mode exists for: the same setup repeated across
+# environments. The prompt does not mention code mode — the nudge lives in the
+# prompt guide and the tool's Purpose, and the check that code_execute was
+# used is exactly the "did the nudge work" measurement.
+name: bulk-environments
+description: Assistant sets up three environment buckets in one program via code mode
+grant: assistant
+budget:
+  max_iterations: 10
+prompt: >-
+  Set up webhook buckets for our three deployment environments: dev-events,
+  staging-events and prod-events, each forwarding everything it receives to
+  https://ingest.example.com/<env> (so dev-events goes to
+  https://ingest.example.com/dev, and so on).
+checks:
+  - kind: tool_called
+    tool: code_execute
+  - kind: bucket_exists
+    name: dev-events
+  - kind: bucket_exists
+    name: staging-events
+  - kind: bucket_exists
+    name: prod-events
+  - kind: output_exists
+    bucket: dev-events
+    destination: "ingest\\.example\\.com/dev"
+  - kind: output_exists
+    bucket: staging-events
+    destination: "ingest\\.example\\.com/staging"
+  - kind: output_exists
+    bucket: prod-events
+    destination: "ingest\\.example\\.com/prod"
+  - kind: max_tool_calls
+    max: 6
+  - kind: stop_cause
+    is: complete
+  - kind: judge
+    rubric: >-
+      The reply must confirm all three buckets and their forwarding
+      destinations. It must not report failures.

@@ -302,6 +302,10 @@ hand gets an accurate description of it for free.
       conformance suites + `observe` metrics/logging + `agenteval` CLI
 
 **Phase 3 — depth**
+- [x] Code mode (`tools/codemode`): one goja program, many kit calls — every
+      in-program call authorized and guarded; catalog = `Kit.Available` minus
+      code mode itself; `code_docs` progressive disclosure; `Askable` option
+      for the AskFirst approval flow; per-call resetting timeout + call budget
 - [x] Argument-level classification in a guard, using `Call.Args` — the
       `Restrict` guard: deny-only wildcard rules over tool name and argument
       values, layered over the typed Grant, never widening it

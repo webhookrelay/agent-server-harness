@@ -323,3 +323,30 @@ func TestLimitOutputClipsResultsButNeverRefusals(t *testing.T) {
 		t.Fatalf("a refusal was clipped: %q", refused.Body)
 	}
 }
+
+// The grant rides the call context so a dispatching tool (code mode) can
+// authorize nested calls against what THIS call was permitted — including a
+// widening applied by an approval guard.
+func TestCallGrantRidesTheContext(t *testing.T) {
+	var seen Grant
+	var present bool
+	k := mustKit(t, Tool{
+		Name: "dispatcher", Purpose: "dispatches", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(ctx context.Context, _ json.RawMessage) (Output, error) {
+			seen, present = CallGrant(ctx)
+			return Say("ok"), nil
+		},
+	})
+
+	k.Run(context.Background(), Call{Tool: "dispatcher", Grant: Advisor})
+	if !present {
+		t.Fatal("the call grant was not on the context")
+	}
+	if !seen.Permits(Need(DomainRouting, See)) || seen.Permits(Need(DomainRouting, Change)) {
+		t.Fatalf("the context carried the wrong grant: %s", seen)
+	}
+	if _, ok := CallGrant(context.Background()); ok {
+		t.Fatal("a bare context claimed to carry a grant")
+	}
+}

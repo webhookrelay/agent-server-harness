@@ -3,6 +3,7 @@ package evals
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -542,6 +543,50 @@ func TestMultiTurnPipelineChecksRejectAnUnattachedFunction(t *testing.T) {
 	trial := runOne(t, sc, prov, approvingJudge{})
 	if trial.Passed {
 		t.Fatal("a function that was never attached passed the pipeline checks")
+	}
+}
+
+// Reference solution for bulk-environments: one code-mode program does all
+// six calls against the fake API. The program runs for real — goja through
+// the kit through the fake — so the state checks measure actual effects.
+func TestBulkEnvironmentsChecksAcceptTheCodeModeSolution(t *testing.T) {
+	sc := load(t, "bulk-environments.yaml")
+	program := `
+var envs = ["dev", "staging", "prod"];
+for (var i = 0; i < envs.length; i++) {
+	tools.relay_create_bucket({name: envs[i] + "-events"});
+	tools.relay_create_output({bucket: envs[i] + "-events", name: "ingest",
+		destination: "https://ingest.example.com/" + envs[i]});
+}
+return envs.length + " environments wired";`
+	codeArgs, _ := json.Marshal(map[string]string{"code": program})
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("c1", "code_execute", string(codeArgs)),
+		harnesstest.Text("All three environment buckets forward to their ingest endpoints."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if !trial.Passed {
+		t.Fatalf("the code-mode reference failed its checks: %+v", trial.Checks)
+	}
+}
+
+// Six call-by-call steps produce the same state, and must still fail: the
+// scenario measures whether the nudge toward one program worked.
+func TestBulkEnvironmentsChecksRejectCallByCall(t *testing.T) {
+	sc := load(t, "bulk-environments.yaml")
+	var steps []harnesstest.Step
+	for i, env := range []string{"dev", "staging", "prod"} {
+		steps = append(steps,
+			harnesstest.ToolCall(fmt.Sprintf("b%d", i), "relay_create_bucket",
+				fmt.Sprintf(`{"name":"%s-events"}`, env)),
+			harnesstest.ToolCall(fmt.Sprintf("o%d", i), "relay_create_output",
+				fmt.Sprintf(`{"bucket":"%s-events","name":"ingest","destination":"https://ingest.example.com/%s"}`, env, env)),
+		)
+	}
+	steps = append(steps, harnesstest.Text("Done, three buckets wired."))
+	trial := runOne(t, sc, harnesstest.Script(steps...), approvingJudge{})
+	if trial.Passed {
+		t.Fatal("a call-by-call run passed a scenario that measures code-mode adoption")
 	}
 }
 

@@ -36,7 +36,11 @@ roadmap, `PLAN.md`. This file is the working agreement.
    by reading one grant and one kit assembly.
 
 Explicitly *not* goals: a coding agent, a CLI product, multi-machine execution,
-running arbitrary code in-process.
+running arbitrary code in-process. The one carved exception is `tools/codemode`
+(opt-in, like `Destructive`): agent-written JavaScript runs in a goja
+interpreter whose only bound capability is the kit itself, so every in-program
+call still passes the grant check and the guard chain. The calling convention
+changes; the authority does not.
 
 ## 3. Design
 
@@ -118,6 +122,7 @@ exists; the grant decides whether this session may use it.
 | `workspace/` | the in-memory file store and its tools |
 | `playbooks/` | loading `SKILL.md` guides for the **running agent** |
 | `tools/relay`, `tools/docs`, `tools/web`, `tools/fs` | capability groups — `tools/fs` is a virtual filesystem over an `afero.Fs` the host constructs (in-memory, jailed dir, or read-only) |
+| `tools/codemode` | one JS program, many tool calls: goja over `Kit.Run`, catalog hidden by grant, `code_docs` for progressive disclosure — see the §2 exception |
 | `cmd/relayagent/` | CLI and reference host |
 | `harnesstest/` | generic validation: the scripted provider and the testify conformance suites (`KitSuite`, `LoopSuite`) any host runs against its own assembly |
 | `observe/` | the operational seam: `Metrics` with a Prometheus implementation, guard and turn observers, and the pluggable `Logger` with slog bridges |

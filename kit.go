@@ -127,8 +127,26 @@ func (k *Kit) execute(tool Tool) Runner {
 			short := Scope{Domain: tool.Needs.Domain, Access: missing}
 			return Refusal(tool.Name, short, "")
 		}
-		return invokeSafely(ctx, tool, call.Args)
+		// The effective grant (after any guard widened it) rides the context,
+		// so a tool that dispatches nested calls — code mode running a
+		// program of tool calls — authorizes them against what this call was
+		// actually permitted, not against a stale copy.
+		return invokeSafely(withCallGrant(ctx, call.Grant), tool, call.Args)
 	}
+}
+
+type grantKey struct{}
+
+func withCallGrant(ctx context.Context, g Grant) context.Context {
+	return context.WithValue(ctx, grantKey{}, g)
+}
+
+// CallGrant reports the grant the current tool call runs under. It is only
+// present inside a Kit.Run invocation; anywhere else the second return is
+// false, and a dispatcher without it must fail closed.
+func CallGrant(ctx context.Context) (Grant, bool) {
+	g, ok := ctx.Value(grantKey{}).(Grant)
+	return g, ok
 }
 
 // Refusal builds the output for a call stopped by authorization. Feedback,
