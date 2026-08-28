@@ -47,6 +47,14 @@ func failWith(err error) func() (*llm.Response, error) {
 	return func() (*llm.Response, error) { return nil, err }
 }
 
+func respondTool(id, raw string, input int) func() (*llm.Response, error) {
+	return func() (*llm.Response, error) {
+		resp := toolTurn(id, "reader", raw)
+		resp.Usage = llm.Usage{InputTokens: input, OutputTokens: 10}
+		return resp, nil
+	}
+}
+
 // compactSession drives a session through several turns against a policy.
 func compactSession(t *testing.T, prov llm.Provider, policy *CompactPolicy, turns ...string) [][]Event {
 	t.Helper()
@@ -195,5 +203,35 @@ func TestOverflowWithoutAPolicyStops(t *testing.T) {
 	done := turns[0][len(turns[0])-1]
 	if done.Reason != StopCauseOverflow {
 		t.Fatalf("expected context_overflow, got %s", done.Reason)
+	}
+}
+
+// A single user request can contain many assistant/tool-result iterations.
+// Compaction must cut a completed prefix inside that turn rather than waiting
+// for another user message that may never arrive.
+func TestCompactionCutsABalancedPrefixInsideOneLongTurn(t *testing.T) {
+	prov := &seqProvider{steps: []func() (*llm.Response, error){
+		respondTool("first", `{"page":1}`, 100),
+		respondTool("second", `{"page":2}`, 900),
+		respond("SUMMARY: objective and first page are complete", 80),
+		respond("finished after compaction", 120),
+	}}
+	policy := &CompactPolicy{ContextTokens: 1000, Reserve: 100, KeepRecent: 10}
+
+	turns := compactSession(t, prov, policy, "inspect every page")
+	done := turns[0][len(turns[0])-1]
+	if done.Reason != StopCauseComplete || done.Usage.Compactions != 1 {
+		t.Fatalf("long turn did not compact and finish: %+v", done)
+	}
+	if len(prov.seen) != 4 {
+		t.Fatalf("expected two tools, a summary, and final inference; got %d", len(prov.seen))
+	}
+	last := prov.seen[3].Messages
+	if len(last) < 3 || !strings.Contains(last[0].Text, "SUMMARY") {
+		t.Fatalf("intra-turn summary was not installed: %+v", last)
+	}
+	if last[1].Role != llm.RoleAssistant || len(last[1].ToolCalls) != 1 ||
+		last[2].Role != llm.RoleUser || len(last[2].ToolResults) != 1 {
+		t.Fatalf("retained tool call/result pair is unbalanced: %+v", last)
 	}
 }

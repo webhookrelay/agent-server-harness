@@ -5,8 +5,9 @@
 //	store, _ := sessionstore.New(db) // the host's own *gorm.DB
 //	history, _, _ := store.History(ctx, sessionID)
 //	session, _ := harness.NewSession(ctx, harness.Setup{
-//		History: history,
-//		OnTurn:  store.Hook(sessionID),
+//		History:      history,
+//		OnCheckpoint: store.Checkpoint(sessionID),
+//		OnTurn:       store.Hook(sessionID),
 //		...
 //	}, budget)
 //	kit = kit.Guarded(store.Guard(sessionID)) // tool-call analytics, optional
@@ -149,32 +150,63 @@ func (s *Store) SaveTurn(ctx context.Context, id string, history []llm.Message,
 			return err
 		}
 
-		// Replace, not diff: history is append-only in a healthy session, but
-		// truncation handling can rewrite a tail, and replacing is the shape
-		// that is impossible to get subtly wrong.
-		if err := tx.Where("session_id = ?", id).Delete(&MessageRecord{}).Error; err != nil {
+		return replaceHistory(tx, id, history)
+	})
+}
+
+// SaveCheckpoint records in-progress history without counting a completed
+// turn or accumulating usage. The session calls this before executing tools
+// and after each result, so a restart resumes from the last durable boundary
+// rather than from the previous user turn.
+func (s *Store) SaveCheckpoint(ctx context.Context, id string, history []llm.Message) error {
+	if id == "" {
+		return fmt.Errorf("sessionstore: session id is required")
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rec SessionRecord
+		if err := tx.Where("id = ?", id).FirstOrCreate(&rec, SessionRecord{ID: id}).Error; err != nil {
 			return err
 		}
-		rows := make([]MessageRecord, 0, len(history))
-		for i, m := range history {
-			row := MessageRecord{SessionID: id, Seq: i, Role: string(m.Role), Text: m.Text}
-			if len(m.ToolCalls) > 0 {
-				if row.ToolCalls, err = json.Marshal(m.ToolCalls); err != nil {
-					return fmt.Errorf("encoding tool calls: %w", err)
-				}
-			}
-			if len(m.ToolResults) > 0 {
-				if row.ToolResults, err = json.Marshal(m.ToolResults); err != nil {
-					return fmt.Errorf("encoding tool results: %w", err)
-				}
-			}
-			rows = append(rows, row)
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		return tx.Create(&rows).Error
+		return replaceHistory(tx, id, history)
 	})
+}
+
+// Checkpoint adapts SaveCheckpoint to harness.Setup.OnCheckpoint.
+func (s *Store) Checkpoint(id string) func(context.Context, []llm.Message) error {
+	return func(ctx context.Context, history []llm.Message) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return s.SaveCheckpoint(ctx, id, history)
+	}
+}
+
+// replaceHistory is shared by final saves and in-progress checkpoints.
+// Replacing is intentional: compaction rewrites a prefix, so append-only rows
+// would need a second protocol for invalidating an older surface.
+func replaceHistory(tx *gorm.DB, id string, history []llm.Message) error {
+	if err := tx.Where("session_id = ?", id).Delete(&MessageRecord{}).Error; err != nil {
+		return err
+	}
+	rows := make([]MessageRecord, 0, len(history))
+	for i, m := range history {
+		row := MessageRecord{SessionID: id, Seq: i, Role: string(m.Role), Text: m.Text}
+		var err error
+		if len(m.ToolCalls) > 0 {
+			if row.ToolCalls, err = json.Marshal(m.ToolCalls); err != nil {
+				return fmt.Errorf("encoding tool calls: %w", err)
+			}
+		}
+		if len(m.ToolResults) > 0 {
+			if row.ToolResults, err = json.Marshal(m.ToolResults); err != nil {
+				return fmt.Errorf("encoding tool results: %w", err)
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return tx.Create(&rows).Error
 }
 
 // History loads a session's messages, ready for harness.Setup.History. The

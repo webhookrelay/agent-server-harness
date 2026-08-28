@@ -88,6 +88,25 @@ func TestTotalsAccumulateAcrossTurns(t *testing.T) {
 	require.Len(t, got, 4)
 }
 
+func TestCheckpointPersistsProgressWithoutCompletingATurn(t *testing.T) {
+	store := newStore(t)
+	ctx := t.Context()
+	partial := history()[:3]
+
+	record := store.Checkpoint("active")
+	require.NoError(t, record(ctx, partial))
+
+	got, found, err := store.History(ctx, "active")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, partial, got, "a restart lost the latest completed tool result")
+
+	sessions, err := store.Sessions(ctx, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+	require.Zero(t, sessions[0].Turns, "an in-progress checkpoint counted as a completed turn")
+}
+
 func TestGuardRecordsToolCallsIncludingRefusals(t *testing.T) {
 	store := newStore(t)
 	ctx := t.Context()
@@ -129,8 +148,9 @@ func TestASessionResumesFromTheStore(t *testing.T) {
 	run := func(prov llm.Provider, historySeed []llm.Message, msg string) {
 		session, err := harness.NewSession(ctx, harness.Setup{
 			Provider: prov, Kit: kit, Grant: grant, Prompt: "test agent",
-			History: historySeed,
-			OnTurn:  store.Hook("conv-1"),
+			History:      historySeed,
+			OnCheckpoint: store.Checkpoint("conv-1"),
+			OnTurn:       store.Hook("conv-1"),
 		}, harness.Budget{TurnTimeout: 10 * time.Second})
 		require.NoError(t, err)
 		defer session.Close()

@@ -98,6 +98,7 @@ const (
 	StopCauseRefusal      StopCause = "refusal"
 	StopCauseProviderFail StopCause = "provider_failure"
 	StopCauseOverflow     StopCause = "context_overflow"
+	StopCauseStoreFail    StopCause = "persistence_failure"
 )
 
 func (s StopCause) explain() string {
@@ -116,6 +117,8 @@ func (s StopCause) explain() string {
 		return "The model backend failed and I could not continue."
 	case StopCauseOverflow:
 		return "This conversation has grown past what I can hold at once. Start a new conversation, or repeat the request with less context."
+	case StopCauseStoreFail:
+		return "I could not safely save my progress, so I stopped before doing more work. What was already completed may still stand."
 	default:
 		return ""
 	}

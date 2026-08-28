@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -452,6 +453,145 @@ func TestOnTurnReceivesTheFullHistory(t *testing.T) {
 	}
 	if gotHistory[3].Text != "all done" {
 		t.Fatalf("the final assistant message is missing: %+v", gotHistory[3])
+	}
+}
+
+// Checkpoint failure is a safety stop: the assistant turn naming the mutation
+// must be durable before the mutation is allowed to run.
+func TestCheckpointFailureStopsBeforeToolExecution(t *testing.T) {
+	var ran bool
+	mutator := Tool{
+		Name: "mutator", Purpose: "Changes something in the test account.", Params: NoParams(),
+		Needs: Need(DomainRouting, Change),
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			ran = true
+			return Say("changed"), nil
+		},
+	}
+	checkpoints := 0
+	events := runTurn(t, Setup{
+		Provider: &fakeProvider{turns: []*llm.Response{toolTurn("c1", "mutator", `{}`)}},
+		Kit:      mustKit(t, mutator), Grant: Assistant,
+		OnCheckpoint: func(context.Context, []llm.Message) error {
+			checkpoints++
+			if checkpoints == 2 { // user prompt saved; assistant tool intent fails
+				return errors.New("database unavailable")
+			}
+			return nil
+		},
+	}, DefaultBudget(), "change it")
+
+	if ran {
+		t.Fatal("a live mutation ran after its intent failed to persist")
+	}
+	if lastEvent(events).Reason != StopCauseStoreFail {
+		t.Fatalf("checkpoint failure reported %q", lastEvent(events).Reason)
+	}
+}
+
+type firstTurnThenTextProvider struct {
+	mu       sync.Mutex
+	requests []llm.Request
+	first    *llm.Response
+}
+
+func (p *firstTurnThenTextProvider) Name() string { return "interruptible" }
+func (p *firstTurnThenTextProvider) Infer(_ context.Context, req llm.Request) (*llm.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests = append(p.requests, req)
+	if p.first != nil {
+		resp := p.first
+		p.first = nil
+		return resp, nil
+	}
+	return textTurn("followed the new instruction"), nil
+}
+
+// Steering cancels the in-flight call, preserves earlier results, answers
+// every unrun call, and starts the human's replacement instruction next.
+func TestSteerCancelsAndContinuesFromCompletedWork(t *testing.T) {
+	slowStarted := make(chan struct{})
+	quickRuns := 0
+	quick := Tool{
+		Name: "quick", Purpose: "Completes one useful read immediately.", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(context.Context, json.RawMessage) (Output, error) {
+			quickRuns++
+			return Say("quick result"), nil
+		},
+	}
+	slow := Tool{
+		Name: "slow", Purpose: "Waits until the user interrupts the call.", Params: NoParams(),
+		Needs: Need(DomainRouting, See),
+		Invoke: func(ctx context.Context, _ json.RawMessage) (Output, error) {
+			close(slowStarted)
+			<-ctx.Done()
+			return Output{}, ctx.Err()
+		},
+	}
+	prov := &firstTurnThenTextProvider{first: &llm.Response{
+		Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "quick-1", Name: "quick", Input: json.RawMessage(`{}`)},
+			{ID: "slow-1", Name: "slow", Input: json.RawMessage(`{}`)},
+		}},
+		StopReason: llm.StopToolUse,
+	}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := NewSession(ctx, Setup{
+		Provider: prov, Kit: mustKit(t, quick, slow), Grant: Advisor,
+		Prompt: "test", Logger: quietLogger(),
+	}, DefaultBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := sess.Send("do the old plan"); err != nil {
+		t.Fatal(err)
+	}
+	<-slowStarted
+	if err := sess.Steer("stop there and use what is already done"); err != nil {
+		t.Fatal(err)
+	}
+
+	var done []Event
+	for ev := range sess.Events() {
+		if ev.Type == EventDone {
+			done = append(done, ev)
+			if len(done) == 2 {
+				break
+			}
+		}
+	}
+	if done[0].Reason != StopCauseCanceled || done[1].Reason != StopCauseComplete {
+		t.Fatalf("steered turn causes: %+v", done)
+	}
+	if quickRuns != 1 {
+		t.Fatalf("completed work ran %d times", quickRuns)
+	}
+
+	prov.mu.Lock()
+	reqs := append([]llm.Request(nil), prov.requests...)
+	prov.mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected the original and steered inference, got %d", len(reqs))
+	}
+	last := reqs[1].Messages
+	if last[len(last)-1].Text != "stop there and use what is already done" {
+		t.Fatalf("steering instruction was not queued: %+v", last)
+	}
+	var sawQuick bool
+	for _, m := range last {
+		for _, result := range m.ToolResults {
+			if result.CallID == "quick-1" && result.Content == "quick result" {
+				sawQuick = true
+			}
+		}
+	}
+	if !sawQuick {
+		t.Fatal("the steered turn lost completed tool work")
 	}
 }
 

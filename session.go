@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,13 +106,21 @@ type Setup struct {
 	// and treat storage failure as the host's problem to log, not a reason
 	// to interrupt the conversation.
 	OnTurn func(history []llm.Message, cause StopCause, totals UsageTotals)
+	// OnCheckpoint persists in-progress history. It is called synchronously
+	// after every history transition, including before tools execute and after
+	// each individual tool result. Returning an error stops the turn: continuing
+	// after losing the durable record could repeat a live mutation after a
+	// process restart.
+	OnCheckpoint func(ctx context.Context, history []llm.Message) error
 }
 
 var (
-	ErrNoProvider = errors.New("harness: Setup.Provider is required")
-	ErrNoKit      = errors.New("harness: Setup.Kit is required")
-	ErrNoPrompt   = errors.New("harness: Setup.Prompt is required")
-	ErrSessionEnd = errors.New("harness: session closed")
+	ErrNoProvider   = errors.New("harness: Setup.Provider is required")
+	ErrNoKit        = errors.New("harness: Setup.Kit is required")
+	ErrNoPrompt     = errors.New("harness: Setup.Prompt is required")
+	ErrSessionEnd   = errors.New("harness: session closed")
+	ErrNoActiveTurn = errors.New("harness: no turn is active")
+	ErrEmptySteer   = errors.New("harness: steering instruction is empty")
 )
 
 // Session is one conversation, running as a goroutine in the host process.
@@ -130,14 +139,19 @@ type Session struct {
 	widen  chan Scope
 	closed sync.Once
 
+	activeMu     sync.Mutex
+	activeCancel context.CancelFunc
+	queued       int
+	cancelQueued int
+
 	// grant and history are owned by the run goroutine. Widen posts to the
 	// widen channel rather than touching grant, so there is exactly one writer.
 	grant   Grant
 	history []llm.Message
 	repeats repeatTracker
 	// turnStart indexes the current turn's opening user message; compaction
-	// never reaches past it. lastUsage is the previous inference's usage —
-	// the freshest measure of how full the context is.
+	// uses it to recognize balanced intra-turn cuts. lastUsage is the previous
+	// inference's usage — the freshest measure of how full the context is.
 	turnStart int
 	lastUsage llm.Usage
 }
@@ -170,7 +184,7 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 		budget: budget.withDefaults(),
 		grant:  setup.Grant,
 		log:    setup.Logger.With("grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
-		in:     make(chan string),
+		in:     make(chan string, 16),
 		out:    make(chan Event, 32),
 		widen:  make(chan Scope, 4),
 		// The seed is copied so a caller reusing its slice cannot mutate a
@@ -207,15 +221,58 @@ func (s *Session) Widen(scope Scope) error {
 // flight may not be reflected yet.
 func (s *Session) Grant() Grant { return s.grant }
 
-// Send queues a user message. It blocks until the session picks it up or the
-// session ends.
+// Send queues a user message. A small bounded queue lets a UI submit a follow-up
+// while the current turn is wrapping up; it blocks only when that queue is full.
 func (s *Session) Send(text string) error {
+	s.activeMu.Lock()
+	s.queued++
+	s.activeMu.Unlock()
 	select {
 	case s.in <- text:
 		return nil
 	case <-s.ctx.Done():
+		s.activeMu.Lock()
+		s.queued--
+		s.activeMu.Unlock()
 		return ErrSessionEnd
 	}
+}
+
+// CancelTurn interrupts the active user turn without ending the conversation.
+// Completed tool results remain in history and are checkpointed; calls that
+// had not started are answered as unrun so the next provider request is valid.
+func (s *Session) CancelTurn() error {
+	s.activeMu.Lock()
+	cancel := s.activeCancel
+	if cancel == nil && s.queued > 0 {
+		s.cancelQueued++
+		s.activeMu.Unlock()
+		return nil
+	}
+	s.activeMu.Unlock()
+	if cancel == nil {
+		return ErrNoActiveTurn
+	}
+	cancel()
+	return nil
+}
+
+// Steer interrupts the active turn, if any, and queues the human's replacement
+// instruction as the next turn. It is the atomic form of CancelTurn followed
+// by Send: the instruction cannot be lost in the gap between the two calls.
+func (s *Session) Steer(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return ErrEmptySteer
+	}
+	s.activeMu.Lock()
+	cancel := s.activeCancel
+	if cancel != nil {
+		cancel()
+	} else if s.queued > 0 {
+		s.cancelQueued++
+	}
+	s.activeMu.Unlock()
+	return s.Send(text)
 }
 
 // Events is the output stream. It is closed when the session ends.
@@ -274,14 +331,43 @@ func (s *Session) drain() {
 // turn drives one user message to completion.
 func (s *Session) turn(text string) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.budget.TurnTimeout)
-	defer cancel()
+	s.activeMu.Lock()
+	s.queued--
+	s.activeCancel = cancel
+	if s.cancelQueued > 0 {
+		s.cancelQueued--
+		cancel()
+	}
+	s.activeMu.Unlock()
+	defer func() {
+		cancel()
+		s.activeMu.Lock()
+		s.activeCancel = nil
+		s.activeMu.Unlock()
+	}()
 
 	s.turnStart = len(s.history)
 	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: text})
 	s.repeats = repeatTracker{}
 
 	totals := UsageTotals{}
-	cause, wrapped := s.loop(ctx, &totals)
+	cause, wrapped := StopCauseStoreFail, false
+	if err := s.checkpoint(s.history); err != nil {
+		s.persistenceError(err)
+	} else {
+		cause, wrapped = s.loop(ctx, &totals)
+	}
+	if cause == StopCauseCanceled {
+		s.history = append(s.history, llm.Message{
+			Role: llm.RoleAssistant,
+			Text: "The user interrupted this turn. Tool results already recorded above " +
+				"are complete; calls marked unrun did not execute.",
+		})
+		if err := s.checkpoint(s.history); err != nil {
+			s.persistenceError(err)
+			cause = StopCauseStoreFail
+		}
+	}
 
 	// When the model already delivered its own wrap-up on the final step,
 	// the canned explanation would just contradict it.
@@ -318,7 +404,10 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			return StopCauseTokenBudget, false
 		}
 		totals.Iterations = iteration
-		s.maybeCompact(ctx, totals)
+		if err := s.maybeCompact(ctx, totals); err != nil {
+			s.persistenceError(err)
+			return StopCauseStoreFail, false
+		}
 
 		// The last budgeted step is the wrap-up: no tools, an explicit notice,
 		// and whatever the model says stands as its honest account of the turn.
@@ -360,6 +449,10 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		s.lastUsage = resp.Usage
 
 		s.history = append(s.history, resp.Message)
+		if err := s.checkpoint(s.history); err != nil {
+			s.persistenceError(err)
+			return StopCauseStoreFail, false
+		}
 
 		if resp.Message.Text != "" {
 			s.emit(Event{Type: EventText, Text: resp.Message.Text, Iteration: iteration})
@@ -390,6 +483,10 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		if resp.StopReason == llm.StopMaxTokens && len(resp.Message.ToolCalls) > 0 {
 			s.log.Warn("turn truncated with pending tool calls", "calls", len(resp.Message.ToolCalls))
 			s.history = append(s.history, truncatedResults(resp.Message.ToolCalls))
+			if err := s.checkpoint(s.history); err != nil {
+				s.persistenceError(err)
+				return StopCauseStoreFail, false
+			}
 			continue
 		}
 
@@ -397,12 +494,16 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			return StopCauseComplete, false
 		}
 
-		results, canceled := s.runCalls(ctx, resp.Message.ToolCalls, iteration, totals)
-		if canceled {
-			return StopCauseCanceled, false
-		}
+		results, stopped := s.runCalls(ctx, resp.Message.ToolCalls, iteration, totals)
 		// All results for one assistant turn go back in a single user message.
 		s.history = append(s.history, llm.Message{Role: llm.RoleUser, ToolResults: results})
+		if err := s.checkpoint(s.history); err != nil {
+			s.persistenceError(err)
+			return StopCauseStoreFail, false
+		}
+		if stopped != "" {
+			return stopped, false
+		}
 
 		s.emit(Event{Type: EventUsage, Iteration: iteration, Usage: copyTotals(totals)})
 	}
@@ -433,11 +534,13 @@ func (r *repeatTracker) observe(call llm.ToolCall) int {
 // kit cannot tell a harmless call from a destructive one of the same tool — and
 // two concurrent writes to the same bucket are precisely the race it could not
 // prevent. Parallelism here would buy latency and cost correctness.
-func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration int, totals *UsageTotals) ([]llm.ToolResult, bool) {
+func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration int, totals *UsageTotals) ([]llm.ToolResult, StopCause) {
 	results := make([]llm.ToolResult, 0, len(calls))
-	for _, call := range calls {
+	for i, call := range calls {
 		if ctx.Err() != nil {
-			return results, true
+			cause := s.classifyLoopError(ctx, ctx.Err())
+			results = append(results, stoppedResults(calls[i:], cause)...)
+			return results, cause
 		}
 		totals.ToolCalls++
 
@@ -462,16 +565,17 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 			results = append(results, llm.ToolResult{
 				CallID: call.ID, Content: out.Body, IsError: true,
 			})
+			if err := s.checkpointWithResults(results); err != nil {
+				s.persistenceError(err)
+				results = append(results, stoppedResults(calls[i+1:], StopCauseStoreFail)...)
+				return results, StopCauseStoreFail
+			}
 			continue
 		}
 
 		out := s.setup.Kit.Run(ctx, Call{
 			Tool: call.Name, Args: call.Input, Grant: s.grant,
 		})
-
-		if ctx.Err() != nil {
-			return results, true
-		}
 
 		ev := Event{
 			Type: EventToolResult, Tool: call.Name, Summary: out.summary(),
@@ -489,8 +593,62 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		results = append(results, llm.ToolResult{
 			CallID: call.ID, Content: out.Body, IsError: out.Failed,
 		})
+		if err := s.checkpointWithResults(results); err != nil {
+			s.persistenceError(err)
+			results = append(results, stoppedResults(calls[i+1:], StopCauseStoreFail)...)
+			return results, StopCauseStoreFail
+		}
+		if ctx.Err() != nil {
+			cause := s.classifyLoopError(ctx, ctx.Err())
+			results = append(results, stoppedResults(calls[i+1:], cause)...)
+			return results, cause
+		}
 	}
-	return results, false
+	return results, ""
+}
+
+func stoppedResults(calls []llm.ToolCall, cause StopCause) []llm.ToolResult {
+	reason := "This call was not run because the turn stopped."
+	switch cause {
+	case StopCauseCanceled:
+		reason = "This call was not run because the user interrupted the turn."
+	case StopCauseDeadline:
+		reason = "This call was not run because the turn's time limit was reached."
+	case StopCauseStoreFail:
+		reason = "This call was not run because the session checkpoint could not be saved."
+	}
+	results := make([]llm.ToolResult, 0, len(calls))
+	for _, call := range calls {
+		results = append(results, llm.ToolResult{
+			CallID:  call.ID,
+			Content: reason,
+			IsError: true,
+		})
+	}
+	return results
+}
+
+// checkpointWithResults persists a valid partial batch without mutating the
+// live history. A crash after the first of several calls therefore resumes
+// with that result and explicit repairs only for calls that never finished.
+func (s *Session) checkpointWithResults(results []llm.ToolResult) error {
+	history := append([]llm.Message(nil), s.history...)
+	history = append(history, llm.Message{
+		Role: llm.RoleUser, ToolResults: append([]llm.ToolResult(nil), results...),
+	})
+	return s.checkpoint(history)
+}
+
+func (s *Session) checkpoint(history []llm.Message) error {
+	if s.setup.OnCheckpoint == nil {
+		return nil
+	}
+	return s.setup.OnCheckpoint(context.WithoutCancel(s.ctx), append([]llm.Message(nil), history...))
+}
+
+func (s *Session) persistenceError(err error) {
+	s.log.Error("persisting session checkpoint", "err", err)
+	s.emit(Event{Type: EventError, Text: "I could not save the session checkpoint: " + err.Error()})
 }
 
 // maxRetryDelay caps a server-requested Retry-After; anything longer and the

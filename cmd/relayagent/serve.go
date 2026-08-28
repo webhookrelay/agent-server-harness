@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,7 +27,8 @@ func runServe(argv []string) error {
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, "Usage: relayagent serve [flags]\n\n"+
 			"Serves the agent over HTTP. POST /ask with {\"prompt\": \"...\"} and read the\n"+
-			"SSE event stream back.\n\n"+
+			"SSE event stream back. The response's X-Session-ID can be posted to\n"+
+			"/sessions/{id}/cancel or /sessions/{id}/steer while that stream is active.\n\n"+
 			"This is a reference host, not a production service: it has no authentication\n"+
 			"and every request uses the same RELAY_API_KEY. A real deployment builds the\n"+
 			"Webhook Relay client from the authenticated caller instead — see build() in\n"+
@@ -40,7 +45,10 @@ func runServe(argv []string) error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /ask", askHandler(a, &o))
+	active := newSessionRegistry()
+	mux.HandleFunc("POST /ask", askHandler(a, &o, active))
+	mux.HandleFunc("POST /sessions/{id}/cancel", cancelHandler(active))
+	mux.HandleFunc("POST /sessions/{id}/steer", steerHandler(active))
 	mux.HandleFunc("GET /tools", toolsHandler(a))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
@@ -76,7 +84,7 @@ type askBody struct {
 	Files  map[string]string `json:"files,omitempty"`
 }
 
-func askHandler(a *agent, o *options) http.HandlerFunc {
+func askHandler(a *agent, o *options, active *sessionRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body askBody
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&body); err != nil {
@@ -97,7 +105,7 @@ func askHandler(a *agent, o *options) http.HandlerFunc {
 		// A per-request agent, so each caller gets its own workspace rather than
 		// reading whatever the last caller uploaded. A real deployment rebuilds
 		// the Webhook Relay client here too, from the authenticated caller.
-		perRequest, err := build(o)
+		perRequest, err := buildWithKnowledge(o, a.knowledge)
 		if err != nil {
 			a.logger.Error("wiring failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -110,18 +118,30 @@ func askHandler(a *agent, o *options) http.HandlerFunc {
 			}
 		}
 
-		session, err := harness.NewSession(r.Context(), perRequest.setup(), perRequest.budget)
+		sessionID, err := newPublicSessionID()
+		if err != nil {
+			a.logger.Error("session id failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		setup := perRequest.setup()
+		setup.SessionID = sessionID
+		session, err := harness.NewSession(r.Context(), setup, perRequest.budget)
 		if err != nil {
 			a.logger.Error("session start failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 		defer session.Close()
+		entry := &activeSession{session: session}
+		active.add(sessionID, entry)
+		defer active.remove(sessionID)
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("X-Session-ID", sessionID)
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
@@ -141,11 +161,103 @@ func askHandler(a *agent, o *options) http.HandlerFunc {
 				return
 			}
 			flusher.Flush()
-			if event.Type == harness.EventDone {
+			if event.Type == harness.EventDone && !entry.consumeSteer() {
 				return
 			}
 		}
 	}
+}
+
+type activeSession struct {
+	session       *harness.Session
+	pendingSteers atomic.Int64
+}
+
+func (s *activeSession) consumeSteer() bool {
+	for {
+		pending := s.pendingSteers.Load()
+		if pending == 0 {
+			return false
+		}
+		if s.pendingSteers.CompareAndSwap(pending, pending-1) {
+			return true
+		}
+	}
+}
+
+type sessionRegistry struct {
+	mu       sync.RWMutex
+	sessions map[string]*activeSession
+}
+
+func newSessionRegistry() *sessionRegistry {
+	return &sessionRegistry{sessions: make(map[string]*activeSession)}
+}
+
+func (r *sessionRegistry) add(id string, session *activeSession) {
+	r.mu.Lock()
+	r.sessions[id] = session
+	r.mu.Unlock()
+}
+
+func (r *sessionRegistry) get(id string) (*activeSession, bool) {
+	r.mu.RLock()
+	session, ok := r.sessions[id]
+	r.mu.RUnlock()
+	return session, ok
+}
+
+func (r *sessionRegistry) remove(id string) {
+	r.mu.Lock()
+	delete(r.sessions, id)
+	r.mu.Unlock()
+}
+
+func cancelHandler(active *sessionRegistry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		entry, ok := active.get(r.PathValue("id"))
+		if !ok {
+			http.Error(w, "active session not found", http.StatusNotFound)
+			return
+		}
+		if err := entry.session.CancelTurn(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+func steerHandler(active *sessionRegistry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		entry, ok := active.get(r.PathValue("id"))
+		if !ok {
+			http.Error(w, "active session not found", http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Prompt string `json:"prompt"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		entry.pendingSteers.Add(1)
+		if err := entry.session.Steer(body.Prompt); err != nil {
+			entry.pendingSteers.Add(-1)
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+func newPublicSessionID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 // toolsHandler publishes what the agent can do, so a UI can render its

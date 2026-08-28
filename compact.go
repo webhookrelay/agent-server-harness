@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,7 +17,8 @@ import (
 // The recipe follows what opencode converged on: trigger with headroom to
 // spare, keep a recent tail verbatim, summarize the rest into an anchored
 // template that merges any earlier summary, and splice the result in as an
-// ordinary exchange. The current turn is never compacted mid-flight.
+// ordinary exchange. Cuts are always at a balanced message boundary: an old
+// user turn or the start of a completed assistant/tool-result iteration.
 type CompactPolicy struct {
 	// ContextTokens is the model's context window. Required.
 	ContextTokens int
@@ -101,23 +103,28 @@ const compactionQuestion = "Summarize the session so far, so we can continue wit
 
 // maybeCompact fires the policy when the projected next request would cross
 // the threshold. It is called between inferences, never mid-splice.
-func (s *Session) maybeCompact(ctx context.Context, totals *UsageTotals) {
+func (s *Session) maybeCompact(ctx context.Context, totals *UsageTotals) error {
 	policy := s.setup.Compact
 	if policy == nil || s.lastUsage == (llm.Usage{}) {
-		return
+		return nil
 	}
 	if contextEstimate(s.lastUsage) < policy.threshold(s.budget.MaxOutputTokens) {
-		return
+		return nil
 	}
 	if err := s.compact(ctx, totals); err != nil {
+		if errors.Is(err, errCheckpoint) {
+			return err
+		}
 		// Failing to compact is not fatal here: the next inference either
 		// fits after all or comes back as an overflow, which has its own path.
 		s.log.Warn("compaction failed", "err", err)
 	}
+	return nil
 }
 
 // compact summarizes everything before the retained tail and splices the
-// summary in as a question-and-answer pair. The current turn is always kept.
+// summary back in. Completed iterations from the current turn may be folded;
+// the retained boundary always leaves assistant calls paired with results.
 func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 	policy := s.setup.Compact
 	tailStart := s.tailStart(policy.keepRecent())
@@ -150,13 +157,23 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 
 	tail := s.history[tailStart:]
 	spliced := make([]llm.Message, 0, len(tail)+2)
-	spliced = append(spliced,
-		llm.Message{Role: llm.RoleUser, Text: compactionQuestion},
-		llm.Message{Role: llm.RoleAssistant, Text: summary},
-	)
+	if len(tail) > 0 && tail[0].Role == llm.RoleAssistant {
+		// An intra-turn cut starts at an assistant/tool-result pair. A single
+		// user summary before it preserves provider alternation without inventing
+		// a tool result for calls that were summarized away.
+		spliced = append(spliced, llm.Message{
+			Role: llm.RoleUser,
+			Text: compactionQuestion + "\n\n" + summary,
+		})
+	} else {
+		spliced = append(spliced,
+			llm.Message{Role: llm.RoleUser, Text: compactionQuestion},
+			llm.Message{Role: llm.RoleAssistant, Text: summary},
+		)
+	}
 	spliced = append(spliced, tail...)
 	s.history = spliced
-	s.turnStart = s.turnStart - tailStart + 2
+	s.turnStart = 0
 	// The context just shrank; the stale estimate must not re-trigger.
 	s.lastUsage = llm.Usage{}
 
@@ -164,29 +181,40 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 		Type: EventCompaction, Text: summary,
 		Summary: fmt.Sprintf("compacted %d messages into a summary", tailStart),
 	})
+	if err := s.checkpoint(s.history); err != nil {
+		return fmt.Errorf("%w: %v", errCheckpoint, err)
+	}
 	return nil
 }
 
-// tailStart picks the earliest turn boundary whose tail fits the budget.
-// A boundary is a real user message — text, no tool results — because a tail
-// starting anywhere else would orphan tool results whose calls were
-// summarized away, and providers reject that. The current turn is the floor.
+var errCheckpoint = errors.New("harness: checkpoint failed")
+
+// tailStart picks a balanced boundary whose recent tail meets the budget. A
+// text user message starts a normal turn. An assistant message starts a
+// completed assistant/tool-result iteration; retaining both prevents orphaned
+// results while allowing one long user request to compact repeatedly.
 func (s *Session) tailStart(keepRecent int) int {
-	best := s.turnStart
+	best := 0
 	spent := 0
-	for i := len(s.history) - 1; i >= 0; i-- {
-		spent += estimateTokens(s.history[i])
-		if i > s.turnStart {
-			continue
-		}
-		m := s.history[i]
-		if m.Role != llm.RoleUser || m.Text == "" || len(m.ToolResults) > 0 {
-			continue
-		}
-		if spent > keepRecent && i != s.turnStart {
+	allowIntraTurn := false
+	for i := s.turnStart + 1; i < len(s.history); i++ {
+		if s.history[i].Role == llm.RoleAssistant {
+			allowIntraTurn = true
 			break
 		}
+	}
+	for i := len(s.history) - 1; i > 0; i-- {
+		spent += estimateTokens(s.history[i])
+		m := s.history[i]
+		boundary := (allowIntraTurn && i > s.turnStart && m.Role == llm.RoleAssistant) ||
+			(m.Role == llm.RoleUser && m.Text != "" && len(m.ToolResults) == 0)
+		if !boundary {
+			continue
+		}
 		best = i
+		if spent >= keepRecent {
+			break
+		}
 	}
 	return best
 }
