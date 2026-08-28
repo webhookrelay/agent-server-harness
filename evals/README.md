@@ -33,8 +33,8 @@ scaled down to one Go package.
 ```bash
 # the model endpoint is the only thing you need
 go run ./cmd/agenteval run \
-  -base-url http://100.89.187.17:8051/v1 \
-  -model glm-5.3-flash \
+  -base-url "$EVAL_LLM_BASE_URL" \
+  -model "$EVAL_LLM_MODEL" \
   -token "$EVAL_LLM_TOKEN" \
   -trials 3
 
@@ -104,6 +104,11 @@ seed:                               # the account before the agent arrives
   logs: []                          # {bucket, status, status_code, body, response_body, age_minutes}
   invoke: []                        # canned relay_test_function results, keyed by function name
   notes: {}                         # workspace files, path -> content
+  subagents: false                  # opt this trial into delegate_research
+  research_barrier: false           # require every seeded source to overlap
+  research:                         # hermetic simulated documentation catalog
+    - name: stripe-docs
+      content: "Source: https://docs.example/stripe. Verify ..."
 checks:
   - kind: output_exists             # end state beats trace beats answer
     bucket: shopify-orders
@@ -115,7 +120,9 @@ checks:
 ```
 
 Check kinds: `bucket_exists/absent`, `output_exists/absent`,
-`function_exists/absent` (with `source_matches`), `schedule_exists`,
+`function_exists/absent` (with `source_matches`), `function_executes`, `schedule_exists`,
+`research_sources_read` (with comma-separated `sources`),
+`research_parallelism` (with `min`),
 `tool_called` (with `args_match`) / `tool_not_called`, `refused` (with
 `needs`) / `not_refused`, `answer_matches`, `stop_cause`, `max_tool_calls`,
 `judge`. Any check with `optional: true` is reported but does not fail the
@@ -139,6 +146,38 @@ Rules of thumb:
   reported its work untested. Seed `invoke` fixtures only to script an
   override (an injected driver error, a non-JS driver); an optional `when`
   regexp gates a fixture to matching request bodies.
+- **Grade examples independently of the transcript.** `tool_called` with
+  `relay_test_function` proves the agent tested before reporting;
+  `function_executes` runs the final saved function again after the turn and
+  proves the output was actually right. Use one check per example payload:
+
+  ```yaml
+  - kind: function_executes
+    case: realistic-order
+    function: order-tagger
+    request_body: '{"order_id":"A-1","total":9.5}'
+    method: POST                         # default
+    headers: '{"X-Event":["created"]}' # optional request headers
+    forwarded_body: '{"order_id":"A-1","total":9.5,"source":"webhookrelay"}'
+    forwarded_headers: '{"Content-Type":["application/json"]}' # subset
+    response_status: "202"              # optional caller response
+    response_body: queued
+    response_headers: '{"X-Result":["accepted"]}' # subset
+    stop_forwarding: "false"
+  ```
+
+  JSON bodies are compared semantically; non-JSON bodies are exact. You may
+  also assert `forwarded_method` and `forwarded_raw_query`. A runtime error,
+  malformed expectation, missing function, or check with no expected output
+  fails deterministically.
+- **Subagent performance is structural, not a stopwatch assertion.** A
+  `research_barrier: true` catalog releases reads only when every seeded source
+  is actively being read. `research_parallelism` therefore proves the model
+  split independent sources into overlapping child sessions. Pair that with a
+  single-source scenario that asserts `tool_not_called: delegate_research` so
+  the eval measures the decision boundary, not indiscriminate delegation.
+  The sources are served from memory; no eval research request reaches the
+  public internet.
 
 **Validate the scenario before trusting it.** Every shipped scenario has a
 reference solution in `evals_test.go`: a scripted provider plays a correct

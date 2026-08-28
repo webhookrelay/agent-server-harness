@@ -5,8 +5,11 @@ customers.** It creates buckets and routing, writes and tests transformation
 functions, diagnoses failing deliveries, and explains what it did — in plain
 language, over a permission model you control.
 
-It is a library. It runs as a goroutine in your process. It has **no filesystem,
-no shell, and no in-process code execution**.
+It is a library. It runs as a goroutine in your process. It has **no shell**,
+and — unless you opt in — no filesystem and no in-process code execution: the
+file tools wrap a filesystem you construct (in-memory, jailed, or read-only),
+and code mode's goja interpreter can reach nothing but the agent's own tool
+kit.
 
 <!-- Illustrative: the tool names and stream markers are real, the session is not a capture. -->
 
@@ -69,6 +72,7 @@ live traffic touched it.
 | *"Fan this out to our warehouse system too."* | Adds a second output, explains that both now receive every request |
 | *"Ping our health endpoint every 5 minutes."* | Creates the schedule, reports the next run time |
 | *"What's the difference between throttling and retries?"* | Reads the docs and answers from them, with links that resolve |
+| *"Compare the auth and retry docs for these three providers."* | Delegates the independent sites to bounded read-only child sessions, then synthesizes their sourced reports |
 | *"Delete the old staging bucket."* | Says it isn't allowed to delete, and exactly what to remove — unless you granted that |
 
 Two things make this more than a chat wrapper:
@@ -115,13 +119,13 @@ surfacing as a failure mid-conversation:
 |---|---|
 | `relayagent ask <prompt>` | One prompt, then exits. Reads stdin if no prompt given. |
 | `relayagent chat` | Interactive. Offers approval when a request is refused. |
-| `relayagent serve` | HTTP + SSE: `POST /ask`, `GET /tools`, `GET /healthz`. |
+| `relayagent serve` | HTTP + SSE: `POST /ask`, active-session `/cancel` and `/steer`, `GET /tools`, `GET /healthz`. |
 | `relayagent tools` | Every tool, the permission it needs, which grants permit it. |
 | `relayagent playbooks` | The playbooks loaded from `-playbooks`. |
 | `relayagent check` | Verifies credentials, playbooks and API connectivity. |
 
 Shared flags: `-grant`, `-model`, `-effort`, `-playbooks`, `-file`,
-`-destructive`, `-steps`, `-timeout`, `-v`.
+`-identity`, `-destructive`, `-steps`, `-timeout`, `-context-window`, `-v`.
 
 ```bash
 relayagent ask -grant advisor "explain how throttling interacts with retries"
@@ -154,6 +158,18 @@ provider := anthropicprov.New(anthropicprov.Config{
     Model:  "claude-opus-5",
     Effort: "high",
 })
+knowledge, err := knowledgetools.New(knowledgetools.Options{
+    Sources: []knowledgetools.Source{{
+        Name: "webhookrelay", IndexURL: "https://webhookrelay.com/llms.txt",
+    }},
+}) // keep this object: its bounded HTTP cache is shared by later requests
+
+identity, err := os.ReadFile("identity.md") // trusted host config, read once
+sessions, err := sessionstore.New(db)       // your existing tenant-safe *gorm.DB
+embedder, err := memory.NewOpenAIEmbedder(memory.OpenAIEmbedderConfig{
+    BaseURL: embeddingBaseURL, APIKey: embeddingKey, Model: embeddingModel,
+})
+memories, err := memory.New(db, embedder)
 ```
 
 ```go
@@ -170,29 +186,66 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
         notes.Seed(name, body)            // uploads, captured payloads, tickets
     }
 
-    kit, err := harness.NewKit(
+    // Tenant identity is captured here, never accepted as a tool argument.
+    memoryTools, err := memories.Tools(tenant.ID, memory.Options{
+        Destructive: tenant.IsAdmin,
+    })
+    conversationID := s.authorizeConversation(tenant.ID, r.PathValue("conversation"))
+    history, _, err := sessions.History(r.Context(), conversationID)
+
+    baseKit, err := harness.NewKit(
         relaytools.Tools(api, relaytools.Options{Destructive: tenant.IsAdmin}),
         docstools.Tools(docstools.Options{}),
+        knowledge.Tools(),
+        memoryTools,
         webtools.Tools(webtools.Options{ExaAPIKey: s.exaKey}),
         workspace.Tools(notes),
         guides.Tools(),
     )
-    kit = kit.Guarded(
-        harness.LimitDuration(30*time.Second),
+    spill := workspace.NewOutputSpill(notes)
+    guards := []harness.Guard{
+        harness.LimitDuration(2*time.Minute),
+        harness.LimitOutput(48<<10, spill.Save),
         harness.Record(func(ctx context.Context, t harness.Trace) {
             s.audit.Write(tenant.ID, t)
         }),
-    )
+    }
+    baseKit = baseKit.Guarded(guards...)
+
+    children, err := subagents.New(subagents.Config{
+        Provider: provider,
+        Kit:      baseKit, // deliberately excludes delegate_research
+        Ceiling:  subagents.DefaultResearchGrant,
+        Prompt: func(childGrant harness.Grant) string {
+            return harness.BuildPrompt(harness.Brief{
+                Grant: childGrant, Playbooks: guides.Refs(),
+                Identity: string(identity), Extra: subagents.ChildPrompt,
+            })
+        },
+        Budget: harness.Budget{
+            MaxIterations: 8, MaxTokens: 100_000,
+            TurnTimeout: 2 * time.Minute,
+        },
+        Compact: &harness.CompactPolicy{ContextTokens: 200_000},
+    })
+    kit, err := harness.NewKit(baseKit.Tools(), children.Tools())
+    kit = kit.Guarded(guards...)
 
     grant := harness.Assistant
     session, err := harness.NewSession(r.Context(), harness.Setup{
         Provider: provider,
         Kit:      kit,
         Grant:    grant,
+        SessionID: conversationID,
+        History:   history,
+        Compact:   &harness.CompactPolicy{ContextTokens: 200_000},
+        OnCheckpoint: sessions.Checkpoint(conversationID),
+        OnTurn:       sessions.Hook(conversationID),
         Prompt: harness.BuildPrompt(harness.Brief{
             Grant:     grant,
             Playbooks: guides.Refs(),
             Workspace: true,
+            Identity:  string(identity),
             Context:   fmt.Sprintf("team %s, %s plan", tenant.Name, tenant.Plan),
         }),
     }, harness.DefaultBudget())
@@ -208,8 +261,59 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-`build()` in [`cmd/relayagent/main.go`](cmd/relayagent/main.go) is this same
-sequence, runnable.
+`OnCheckpoint` saves the opening user message, every assistant turn, and every
+completed tool result before the loop moves on. If the process exits halfway
+through a tool batch, `History` repairs only the calls that never completed;
+already recorded work is not silently run again. `CompactPolicy` can summarize
+a balanced prefix inside one long tool loop, not just older user turns.
+
+`delegate_research` accepts two to four independent assignments and runs their
+child sessions concurrently. Each child receives only the intersection of the
+parent's effective grant and the host's research ceiling, reduced again to
+read access plus guarded web execution. It cannot change account state, spawn
+another child, or escape a parent denial—even if an approval guard tries to
+widen a child call. Parent cancellation reaches every child, and the ordered
+result retains completed sibling reports for the next human steer. The model
+cost ceiling is explicit: `MaxTasks × child Budget.MaxTokens`. Its result
+includes wall-clock `duration_ms` for the batch and each child plus per-child
+usage, so a host can compare the parallel critical path with the sum of child
+work. `Config.OnTaskComplete` provides safe per-child progress telemetry; it
+may run concurrently and a callback panic cannot fail the research batch.
+
+Keep live sessions in your authenticated conversation registry to expose human
+control. `session.CancelTurn()` interrupts the current model/tool context while
+preserving completed results. `session.Steer("use what is already done, but …")`
+cancels and queues the replacement instruction on that same conversation. A
+typical HTTP host maps those to `POST /conversations/{id}/cancel` and
+`POST /conversations/{id}/steer`; authorization for the conversation ID must
+come from the caller, just like the Relay client.
+
+### Identity and product knowledge
+
+`Brief.Identity` is the host-owned equivalent of `identity.md` or `soul.md`.
+It is trusted system-prompt content, so load it at process startup and never
+put uploads or model-authored text in it. For example:
+
+```md
+# Role
+You are Webhook Relay's product agent. Be direct and operationally precise.
+
+# Canonical knowledge
+Product documentation starts at https://webhookrelay.com/llms.txt.
+Use the `webhookrelay` source with `knowledge_index`, then copy an exact page
+URL into `knowledge_read`. Link only to pages you actually read.
+```
+
+The older `docs_read` tool already supports the simple Webhook Relay flow:
+read `/llms.txt`, then read one of its markdown paths. `tools/knowledge` is the
+reusable form for an embedding host: it accepts host-declared catalog roots,
+caches indexes and pages across requests (with conditional refresh), and only
+fetches exact same-origin links present in the current catalog. It is not an
+unrestricted HTTP GET primitive.
+
+`build()` in [`cmd/relayagent/main.go`](cmd/relayagent/main.go) is the runnable
+single-tenant reference for kit assembly, cached knowledge, output spilling and
+compaction. The backend example above adds tenant-scoped persistence and memory.
 
 ### The event stream
 
@@ -219,24 +323,27 @@ browser as SSE.
 | Event | Carries | Render as |
 |---|---|---|
 | `text` | `text` | The agent's prose |
+| `text_delta` | `text` | An incremental streamed prose fragment |
 | `tool_call` | `tool`, `input` | "Looking at your buckets…" |
 | `tool_result` | `tool`, `summary`, `is_error` | A completed step |
 | `refused` | `tool`, `needs` | An approval prompt — see below |
 | `usage` | `usage` | A running token count |
+| `compaction` | `text`, `summary` | Older work was summarized; the turn continues |
 | `error` | `text` | A failure banner |
 | `done` | `reason`, `usage` | End of turn |
 
 `reason` is `complete` when the agent finished. Anything else —
-`max_iterations`, `token_budget`, `deadline`, `refusal`, `provider_failure` —
-means it did not, and the agent has already told the user so in prose. It never
-reports a completion it did not achieve.
+`max_iterations`, `token_budget`, `deadline`, `canceled`, `refusal`,
+`provider_failure`, `context_overflow`, `persistence_failure` — means it did
+not, and the agent has already told the user so in prose. It never reports a
+completion it did not achieve.
 
 ## Permissions are a product decision
 
 A tool declares one **scope**: a domain plus an access level.
 
 Domains: `routing`, `functions`, `schedules`, `logs`, `account`, `docs`, `web`,
-`notes`, `playbooks`.
+`notes`, `playbooks`, `knowledge`, `memory`, `agents`.
 Access: `see`, `change`, `run`, `drop`.
 
 A **grant** is what a session holds. Three presets:
@@ -476,10 +583,13 @@ harness.Tool{
 | `harness` | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event` |
 | `llm` | provider-neutral inference boundary |
 | `llm/anthropicprov` | Anthropic Messages API provider |
-| `workspace` | the in-memory file store and its tools |
+| `workspace` | the in-memory file store, tools, and oversized-output spill manifests |
+| `memory` | tenant-scoped persistent facts/goals and semantic retrieval |
+| `subagents` | bounded concurrent child sessions behind the `agents:run` grant |
 | `playbooks` | loading runtime guides, progressive disclosure |
 | `tools/relay` | Webhook Relay API tools |
 | `tools/docs` | webhookrelay.com documentation, host-locked |
+| `tools/knowledge` | cached host-declared llms.txt catalogs and authorized child pages |
 | `tools/web` | Exa search, SSRF-guarded fetch |
 | `cmd/relayagent` | the CLI and reference host |
 
@@ -491,7 +601,7 @@ Design rationale and roadmap: [`PLAN.md`](PLAN.md).
 ### Tests
 
 ```bash
-go test ./...     # 52 tests, under a second, no network, no credentials
+go test ./...     # deterministic; no network or credentials
 ```
 
 They cover what this code *decides*: grant partitioning, shortfall precision,
@@ -502,17 +612,12 @@ Webhook Relay API or the Anthropic SDK — those seams are faked.
 
 ### Known gaps
 
-- **No context compaction.** History grows within a turn and stops at the token
-  budget. A very long conversation ends rather than degrading.
-- **Non-streaming.** The provider collects a full turn before the loop sees it,
-  so `text` events arrive per turn, not per token. `Event` already carries what
-  a streaming path needs.
+- **Compaction needs an accurate window.** It is enabled only when the host
+  supplies `CompactPolicy.ContextTokens`; one overflow is recovered after a
+  forced compaction, while a second ends honestly.
 - **Scopes are argument-blind.** `web_read` needs `web:see` whether the target
   is `docs.stripe.com` or anything else. A guard can inspect `Call.Args`, so the
   hook exists — see `expanding-capabilities` for the pattern.
-- **SDK calls take no context.** A cancelled turn frees the caller but leaves the
-  request in flight until the client timeout — `TODO(sdk-context)` in
-  `tools/relay/client.go`.
-- **`replace` directive.** `go.mod` points at a local `webhookrelay-go` checkout
-  for schedules and delivery logs, which are on the SDK's main branch but not in
-  v0.5.2. Cut a tag and drop it.
+- **The fixed `docs_read` path is not cached.** Use `tools/knowledge` for a
+  shared cached `llms.txt` catalog; the product-locked docs tool still fetches
+  directly.

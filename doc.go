@@ -1,5 +1,7 @@
-// Package harness runs an LLM agent inside a Go backend, as a goroutine, with
-// no filesystem and no shell.
+// Package harness runs an LLM agent inside a Go backend, as a goroutine,
+// holding no capability its host did not construct — no shell, and no
+// filesystem or code execution unless the host wires in the opt-in tool
+// packages that provide them.
 //
 // # Why it is shaped this way
 //
@@ -10,7 +12,7 @@
 // handed a primitive that could do damage. Every capability is an object a host
 // constructed and scoped before the agent existed.
 //
-// # The four types
+// # The harness types
 //
 //   - [Tool] is one named operation. Look at what [Invoke] does not receive: no
 //     path, no working directory, no command runner, no account identifier. A
@@ -20,11 +22,17 @@
 //   - [Grant] is what a session may do: one access mask per domain. Grants are
 //     values, so widening one produces a new grant and an elevation in one
 //     session cannot leak into another.
+//   - [Kit] is the assembled set of tools a session runs against. [Kit.Run] is
+//     the only path by which a tool executes: it resolves the tool, runs the
+//     [Guard] chain, checks the grant, and contains panics.
+//   - [Guard] is host-installed middleware around every run — [AskFirst],
+//     [Restrict], [LimitDuration], [LimitOutput], [Record]. The grant check is
+//     not a guard; it lives inside [Kit.Run] so a host cannot omit it.
 //   - [Session] is one conversation — a goroutine with an input channel and an
 //     [Event] stream, bounded by a [Budget] and recovered on panic.
-//
-// [Kit.Run] is the only path by which a tool executes. It resolves the tool,
-// runs the [Guard] chain, checks the grant, and contains panics.
+//   - [Budget] bounds a session — iterations, wall clock, tokens, repeated
+//     identical calls — and exhaustion surfaces as a [StopCause], never as
+//     silent success.
 //
 // # Refusal is a first-class outcome
 //

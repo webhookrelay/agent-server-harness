@@ -96,10 +96,13 @@ tool invocation.
 | `harness` (root) | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event` |
 | `llm` | provider-neutral inference boundary |
 | `llm/anthropicprov` | Anthropic Messages API implementation |
-| `workspace` | the in-memory file store and its tools |
+| `workspace` | the in-memory file store, tools, and oversized-output spilling |
+| `memory` | tenant-scoped persistent facts/goals and semantic retrieval |
+| `subagents` | bounded concurrent research sessions with inherited denials |
 | `playbooks` | loading runtime guides, progressive disclosure |
 | `tools/relay` | Webhook Relay API tools |
 | `tools/docs` | webhookrelay.com documentation |
+| `tools/knowledge` | cached host-authorized llms.txt catalogs and child pages |
 | `tools/web` | Exa search, guarded fetch |
 | `cmd/relayagent` | CLI and reference host |
 
@@ -112,7 +115,7 @@ of the embedding backend rather than an implicit property of the harness.
 A tool declares what it *does*, in one **scope**: a domain plus an access mask.
 
 Domains: `routing`, `functions`, `schedules`, `logs`, `account`, `docs`, `web`,
-`notes`, `playbooks`.
+`notes`, `playbooks`, `memory`, `knowledge`, `agents`.
 Access bits: `see`, `change`, `run`, `drop`.
 
 One scope per tool is a constraint, not an oversight. A tool that needs two
@@ -278,14 +281,15 @@ hand gets an accurate description of it for free.
 
 **Phase 2 — production fit (done, except the release chore)**
 - [x] Context compaction at the token ceiling (`CompactPolicy`: anchored
-      summary, retained tail, overflow recovered once — opencode's recipe)
+      summary, retained tail, balanced cuts across earlier turns or inside one
+      long tool loop, overflow recovered once — opencode's recipe)
 - [x] Streaming provider path wired through to `Event` (`llm.Streamer`,
-      `EventTextDelta`; implemented in `openaiprov` over SSE, `anthropicprov`
-      still whole-turn)
+      `EventTextDelta`; implemented in both `openaiprov` and `anthropicprov`)
 - [x] A second provider (`llm/openaiprov`, OpenAI-compatible; used by the
       eval suite against the lab qwen/glm endpoints)
 - [x] Persist sessions so a conversation survives a process restart
-      (`sessionstore/`: gorm-backed, `Setup.History` + `Setup.OnTurn`)
+      (`sessionstore/`: gorm-backed, `Setup.History` + synchronous
+      `Setup.OnCheckpoint` at every durable boundary + `Setup.OnTurn` totals)
 - [x] Cut a `webhookrelay-go` release and drop the `replace` directive
       (v0.6.0: crons, webhook logs, bearer auth, plus `WithContext`,
       `InvokeFunction` name resolution and `WithRateLimit` from PR #10)
@@ -297,7 +301,8 @@ hand gets an accurate description of it for free.
 - [x] Approval denial with feedback (`AskFirst`, `Refusal`)
 - [x] Tool-less wrap-up on the final budgeted step
 - [x] Retry events + `Retry-After`; typed context overflow, never retried
-- [x] Kit-wide `LimitOutput` guard with spill callback
+- [x] Kit-wide `LimitOutput` guard with a first-party, lossless, quota-bounded
+      workspace spill callback and manifest-based retrieval
 - [x] QA path: `evalkit` engine + `evals` environment + `harnesstest`
       conformance suites + `observe` metrics/logging + `agenteval` CLI
 
@@ -309,11 +314,26 @@ hand gets an accurate description of it for free.
 - [x] Argument-level classification in a guard, using `Call.Args` — the
       `Restrict` guard: deny-only wildcard rules over tool name and argument
       values, layered over the typed Grant, never widening it
-- [ ] Mid-turn message queueing (steer/queue promoted at iteration
-      boundaries, as in opencode's v2 runner)
-- [ ] Subagents as child sessions: a task tool spawning a session whose
-      grant is its own minus the parent's denials, spawn permission-gated
-- [ ] Streaming in `anthropicprov`
+- [x] Human cancellation and steering (`CancelTurn`, `Steer`): completed calls
+      stay durable, unrun calls are explicitly answered, replacement guidance
+      continues in the same conversation
+- [x] Tenant-scoped long-term semantic memory for facts, preferences,
+      decisions and goals, with host-captured identity and optional embeddings
+- [x] Cached host-authorized `llms.txt` knowledge catalogs; child HTTP reads
+      must be exact same-origin links from the current index
+- [x] Subagents as bounded child sessions: `delegate_research` runs independent
+      tasks concurrently; `agents:run` gates model spend, children inherit
+      parent denials, an innermost cap defeats widening guards, and cancellation
+      returns completed sibling reports for human steering
+- [ ] Make parent synthesis after delegation solid. Deterministic simulation
+      reduces three independent two-stage investigations from six serial model
+      stages to two concurrent waves (3x shorter), and cancellation/steering
+      preserves completed evidence while replacement tasks run exactly once.
+      In the 2026-08-28 live eval, the model correctly avoided delegation for a
+      single lookup in 3/3 trials and selected three-way concurrent delegation
+      in 3/3 multi-source trials, but only 1/3 multi-source trials synthesized
+      efficiently to completion; the failures repeated a lookup or exhausted
+      the parent iteration budget on unrelated tools.
 - [ ] Domain-scoped sub-loops, so the top-level tool list stays small as the
       surface grows
 - [ ] Response caching on the docs reader
