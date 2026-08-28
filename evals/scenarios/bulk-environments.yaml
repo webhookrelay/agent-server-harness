@@ -30,8 +30,11 @@ checks:
   - kind: output_exists
     bucket: prod-events
     destination: "ingest\\.example\\.com/prod"
+  # Loose on purpose: code_docs diligence and a self-repaired program are
+  # good behaviour, and tool_called code_execute already rejects the pure
+  # call-by-call path. This only bounds flailing.
   - kind: max_tool_calls
-    max: 6
+    max: 8
   - kind: stop_cause
     is: complete
   - kind: judge
