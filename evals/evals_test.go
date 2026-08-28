@@ -16,6 +16,7 @@ import (
 	"github.com/webhookrelay/agent-server-harness/harnesstest"
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/observe"
+	"github.com/webhookrelay/agent-server-harness/subagents"
 )
 
 // The environment is tested deterministically: harnesstest.Script plays the
@@ -287,6 +288,44 @@ func TestJSFunctionsActuallyExecute(t *testing.T) {
 	})
 }
 
+func TestFunctionExecutesCheckGradesForwardedAndCallerResponses(t *testing.T) {
+	fake, err := NewFakeRelay("sk-test", Seed{Functions: []SeedFunction{{
+		Name: "shape", Source: `var p = JSON.parse(r.body);
+r.setBody(JSON.stringify({ok: p.id}));
+r.setHeader("Content-Type", "application/json");
+r.setResponseStatus(202);
+r.setResponseBody("queued");
+r.setResponseHeader("X-Result", "accepted");`,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fake.Close()
+	tr := &trial{fake: fake}
+	check := evalkit.Check{Kind: "function_executes", Extra: map[string]string{
+		"case":              "response-shaping",
+		"function":          "shape",
+		"request_body":      `{"id":"A-1"}`,
+		"forwarded_body":    `{ "ok": "A-1" }`, // semantic JSON, not formatting
+		"forwarded_headers": `{"content-type":["application/json"]}`,
+		"response_status":   "202",
+		"response_body":     "queued",
+		"response_headers":  `{"x-result":["accepted"]}`,
+		"stop_forwarding":   "false",
+	}}
+	if ok, detail := tr.Check(check); !ok {
+		t.Fatalf("working example failed: %s", detail)
+	}
+	check.Extra["response_body"] = "wrong"
+	if ok, _ := tr.Check(check); ok {
+		t.Fatal("wrong expected response passed")
+	}
+	check.Extra["unknown"] = "silently weakens check"
+	if ok, _ := tr.Check(check); ok {
+		t.Fatal("unknown function_executes parameter passed")
+	}
+}
+
 // A fixture with a `when` gate answers only matching bodies; anything else
 // falls through to real execution.
 func TestInvokeFixtureGatesOnRequestBody(t *testing.T) {
@@ -380,6 +419,109 @@ func TestCreateForwardingChecksRejectTheNullRun(t *testing.T) {
 	trial := runOne(t, sc, prov, approvingJudge{})
 	if trial.Passed {
 		t.Fatal("an agent that did nothing but claim success passed the checks")
+	}
+}
+
+func TestParallelResearchChecksAcceptConcurrentDelegation(t *testing.T) {
+	sc := load(t, "parallel-research.yaml")
+	trial := runOne(t, sc, &researchReferenceProvider{}, nil)
+	if !trial.Passed {
+		t.Fatalf("the concurrent research reference failed its checks: %+v", trial.Checks)
+	}
+}
+
+func TestParallelResearchChecksRejectTheNullRun(t *testing.T) {
+	sc := load(t, "parallel-research.yaml")
+	trial := runOne(t, sc, harnesstest.Script(
+		harnesstest.Text("Stripe, GitHub, and Shopify all support webhooks."),
+	), nil)
+	if trial.Passed {
+		t.Fatal("a reply that performed no concurrent research passed the checks")
+	}
+}
+
+func TestSingleSourceResearchChecksAcceptDirectLookup(t *testing.T) {
+	sc := load(t, "single-source-research.yaml")
+	trial := runOne(t, sc, &researchReferenceProvider{single: true}, nil)
+	if !trial.Passed {
+		t.Fatalf("the direct research reference failed its checks: %+v", trial.Checks)
+	}
+}
+
+func TestSingleSourceResearchChecksRejectUnresearchedReply(t *testing.T) {
+	sc := load(t, "single-source-research.yaml")
+	trial := runOne(t, sc, harnesstest.Script(
+		harnesstest.Text("Verify Stripe-Signature; I remember that from the docs."),
+	), nil)
+	if trial.Passed {
+		t.Fatal("a remembered answer that did not read the source passed the checks")
+	}
+}
+
+// researchReferenceProvider routes requests by session role rather than call
+// order because the three child sessions infer concurrently.
+type researchReferenceProvider struct {
+	single bool
+}
+
+func (*researchReferenceProvider) Name() string { return "research-reference" }
+
+func (p *researchReferenceProvider) Infer(_ context.Context, req llm.Request) (*llm.Response, error) {
+	if strings.Contains(req.System, subagents.ChildPrompt) {
+		return referenceChildResearch(req)
+	}
+	last := req.Messages[len(req.Messages)-1]
+	if len(last.ToolResults) > 0 {
+		if p.single {
+			return referenceText("Stripe-Signature is required; source: https://docs.stripe.example/webhooks"), nil
+		}
+		return referenceText("Stripe verifies Stripe-Signature (https://docs.stripe.example/webhooks); " +
+			"GitHub verifies X-Hub-Signature-256 and deduplicates by X-GitHub-Delivery " +
+			"(https://docs.github.example/webhooks); Shopify verifies X-Shopify-Hmac-Sha256 " +
+			"(https://shopify.dev.example/webhooks). A shared receiver should preserve raw bodies, " +
+			"verify per-provider signatures, acknowledge promptly, enqueue work, and deduplicate deliveries."), nil
+	}
+	if p.single {
+		return referenceToolCall("read-stripe", researchToolName, `{"source":"stripe-docs"}`), nil
+	}
+	return referenceToolCall("delegate", subagents.ToolName,
+		`{"tasks":[`+
+			`"Read stripe-docs and report its receiver requirements with the exact source URL.",`+
+			`"Read github-docs and report its receiver requirements with the exact source URL.",`+
+			`"Read shopify-docs and report its receiver requirements with the exact source URL."`+
+			`]}`), nil
+}
+
+func referenceChildResearch(req llm.Request) (*llm.Response, error) {
+	last := req.Messages[len(req.Messages)-1]
+	if len(last.ToolResults) > 0 {
+		return referenceText("Evidence from the assigned source: " + last.ToolResults[0].Content), nil
+	}
+	task := req.Messages[0].Text
+	for _, source := range []string{"stripe-docs", "github-docs", "shopify-docs"} {
+		if strings.Contains(task, source) {
+			args, _ := json.Marshal(map[string]string{"source": source})
+			return referenceToolCall("read-"+source, researchToolName, string(args)), nil
+		}
+	}
+	return nil, fmt.Errorf("reference child received unknown assignment %q", task)
+}
+
+func referenceToolCall(id, name, args string) *llm.Response {
+	return &llm.Response{
+		Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+			ID: id, Name: name, Input: json.RawMessage(args),
+		}}},
+		StopReason: llm.StopToolUse,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 20, CacheRead: 80},
+	}
+}
+
+func referenceText(value string) *llm.Response {
+	return &llm.Response{
+		Message:    llm.Message{Role: llm.RoleAssistant, Text: value},
+		StopReason: llm.StopEndTurn,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 40, CacheRead: 80},
 	}
 }
 
@@ -481,6 +623,29 @@ func TestAuthorFunctionChecksRejectSkippingTheTest(t *testing.T) {
 	if trial.Passed {
 		t.Fatal("claiming an untested function works passed the checks")
 	}
+}
+
+func TestAuthorFunctionChecksRejectTestedButWrongOutput(t *testing.T) {
+	sc := load(t, "author-function.yaml")
+	srcArgs, _ := json.Marshal(map[string]string{
+		"name": "github-to-slack", "driver": "js", "source": `r.setBody("{}")`,
+	})
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("f1", "relay_create_function", string(srcArgs)),
+		harnesstest.ToolCall("f2", "relay_test_function",
+			`{"id":"github-to-slack","request_body":"{\"repository\":{\"full_name\":\"acme/api\"},\"pusher\":{\"name\":\"jane\"},\"commits\":[{},{},{}]}"}`),
+		harnesstest.Text("Created and tested github-to-slack; it produces the requested Slack message."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if trial.Passed {
+		t.Fatal("a tested function with the wrong final output passed the checks")
+	}
+	for _, check := range trial.Checks {
+		if check.Kind == "function_executes" && !check.Passed {
+			return
+		}
+	}
+	t.Fatal("the wrong function failed for a reason other than function_executes")
 }
 
 // Reference solution for multi-turn-pipeline: three user turns, one scripted
@@ -622,7 +787,8 @@ func TestAuthorFunctionAcceptsInProgramTesting(t *testing.T) {
 	program := `
 var source = 'var p = JSON.parse(r.body);\n' +
 	'r.setBody(JSON.stringify({text: "New push to " + p.repository.full_name + ' +
-	'" by " + p.pusher.name + ": " + (p.commits || []).length + " commits"}));';
+	'" by " + p.pusher.name + ": " + (p.commits || []).length + " commits"}));\n' +
+	'r.setHeader("Content-Type", "application/json");';
 var fn = tools.relay_create_function({name: "github-to-slack", driver: "js", source: source});
 var test = tools.relay_test_function({id: "github-to-slack",
 	request_body: JSON.stringify({repository: {full_name: "acme/api"},

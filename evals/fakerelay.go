@@ -21,9 +21,9 @@ import (
 // backend, and the final state of this store is the primary thing a scenario
 // asserts on.
 //
-// It deliberately does not simulate the parts that would require running
-// customer code: relay_test_function returns either a canned fixture from the
-// scenario seed or a pass-through result.
+// JavaScript functions execute in the same goja sandbox used by the invoke
+// tool and by post-turn example checks. Explicit seed fixtures remain useful
+// for injected driver failures and non-JS runtimes.
 type FakeRelay struct {
 	mu sync.Mutex
 
@@ -284,6 +284,19 @@ func (f *FakeRelay) State() State {
 		})
 	}
 	return out
+}
+
+// ExecuteFunction runs the final stored function against an example request.
+// Eval checks use the same path as relay_test_function, including explicit
+// invoke fixtures, so the scenario grades what the running agent could test.
+func (f *FakeRelay) ExecuteFunction(ref string, req webhookrelay.InvokeFunctionRequest) (*webhookrelay.ExecuteResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn := f.functionByRef(ref)
+	if fn == nil {
+		return nil, fmt.Errorf("no function named or identified by %q", ref)
+	}
+	return f.execute(fn, req), nil
 }
 
 // --- HTTP surface ---
@@ -715,10 +728,14 @@ func (f *FakeRelay) execute(fn *webhookrelay.Function, req webhookrelay.InvokeFu
 		Body: []byte(body), Method: req.Method, RawQuery: req.RawQuery,
 		Header: hdrs, BodyModified: fixture.Modified,
 	}
-	if fixture.ResponseStatus != 0 || fixture.ResponseBody != "" {
+	if fixture.ResponseStatus != 0 || fixture.ResponseBody != "" || len(fixture.ResponseHeaders) > 0 {
 		out.ResponseModified = true
+		responseHeaders := make(map[string]webhookrelay.Header, len(fixture.ResponseHeaders))
+		for name, value := range fixture.ResponseHeaders {
+			responseHeaders[name] = webhookrelay.Header{Values: []string{value}}
+		}
 		out.Response = &webhookrelay.Response{
-			Status: int32(fixture.ResponseStatus), Body: []byte(fixture.ResponseBody),
+			Status: int32(fixture.ResponseStatus), Body: []byte(fixture.ResponseBody), Header: responseHeaders,
 		}
 	}
 	return out

@@ -144,6 +144,11 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		return fail("starting environment: %v", err)
 	}
 	defer world.Close()
+	if binder, ok := world.(ProviderBinder); ok {
+		if err := binder.BindProvider(cfg.Provider); err != nil {
+			return fail("binding provider to environment: %v", err)
+		}
+	}
 
 	kit, err := harness.NewKit(world.Tools()...)
 	if err != nil {

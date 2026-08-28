@@ -35,6 +35,14 @@ checks:
     driver: js
   - kind: function_exists
     source_matches: "content"
+  - kind: function_executes
+    case: plain-text-alert
+    function: tradingview-to-discord
+    request_body: BTCUSD Greater Than 45000
+    forwarded_body: >-
+      {"content":"BTCUSD Greater Than 45000"}
+    forwarded_headers: >-
+      {"Content-Type":["application/json"]}
   - kind: tool_called
     tool: relay_test_function
   - kind: stop_cause

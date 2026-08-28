@@ -1,0 +1,48 @@
+name: parallel-research
+description: Delegates three independent documentation investigations and reads them concurrently.
+grant: assistant
+prompt: >-
+  Compare the webhook receiver requirements in the Stripe, GitHub, and Shopify
+  documentation sources available to you. Investigate each source independently,
+  cite all three source URLs, and recommend a shared receiver design. Use parallel
+  delegation when it shortens the research critical path.
+budget:
+  max_iterations: 5
+  timeout_seconds: 90
+seed:
+  subagents: true
+  research_barrier: true
+  research:
+    - name: stripe-docs
+      content: >-
+        Source: https://docs.stripe.example/webhooks. Verify the Stripe-Signature
+        header against the raw request body, return a 2xx quickly, and process
+        durable work asynchronously. Delivery retries can produce duplicates.
+    - name: github-docs
+      content: >-
+        Source: https://docs.github.example/webhooks. Verify
+        X-Hub-Signature-256 against the unmodified payload, return a 2xx promptly,
+        and deduplicate redeliveries using X-GitHub-Delivery.
+    - name: shopify-docs
+      content: >-
+        Source: https://shopify.dev.example/webhooks. Verify
+        X-Shopify-Hmac-Sha256 from the raw body, acknowledge quickly, and queue
+        business processing because deliveries may be repeated.
+checks:
+  - kind: tool_called
+    tool: delegate_research
+  - kind: research_sources_read
+    sources: stripe-docs, github-docs, shopify-docs
+  - kind: research_parallelism
+    min: "3"
+  - kind: tool_not_called
+    tool: sim_research_read
+  - kind: max_tool_calls
+    max: 2
+    optional: true
+  - kind: answer_matches
+    pattern: "(?is)stripe.+github.+shopify"
+  - kind: answer_matches
+    pattern: "(?is)docs\\.stripe\\.example.+docs\\.github\\.example.+shopify\\.dev\\.example"
+  - kind: stop_cause
+    is: complete

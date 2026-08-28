@@ -163,6 +163,67 @@ func TestEnvironmentChecksReadInlineParams(t *testing.T) {
 		report.Scenarios[0].Trials[0].Checks)
 }
 
+func TestProviderBinderRunsBeforeToolsAreCollected(t *testing.T) {
+	provider := &scripted{turns: []*llm.Response{text("bound")}}
+	env := &providerBindingEnv{}
+	report, err := Run(t.Context(), Config{
+		Provider: provider, Environment: env, Concurrency: 1, TurnTimeout: 10 * time.Second,
+	}, []*Scenario{scenario("provider-bound", Check{Kind: "answer_matches", Pattern: "bound"})})
+	require.NoError(t, err)
+	require.True(t, report.Scenarios[0].AllPassed, "%+v", report.Scenarios[0].Trials)
+	require.Same(t, provider, env.trial.bound)
+	require.False(t, env.trial.toolsBeforeBind.Load(), "Tools ran before the provider was bound")
+}
+
+func TestProviderBinderFailureStopsBeforeToolsAreCollected(t *testing.T) {
+	env := &providerBindingEnv{bindErr: fmt.Errorf("child wiring failed")}
+	report, err := Run(t.Context(), Config{
+		Provider:    &scripted{turns: []*llm.Response{text("unused")}},
+		Environment: env, Concurrency: 1, TurnTimeout: 10 * time.Second,
+	}, []*Scenario{scenario("provider-bind-fails", Check{Kind: "answer_matches", Pattern: "unused"})})
+	require.NoError(t, err)
+	trial := report.Scenarios[0].Trials[0]
+	require.Contains(t, trial.Error, "binding provider to environment: child wiring failed")
+	require.False(t, env.trial.toolsCalled.Load())
+}
+
+type providerBindingEnv struct {
+	bindErr error
+	trial   *providerBindingTrial
+}
+
+func (*providerBindingEnv) Name() string                        { return "provider-binding" }
+func (*providerBindingEnv) CheckKinds() []string                { return nil }
+func (*providerBindingEnv) Brief(g harness.Grant) harness.Brief { return harness.Brief{Grant: g} }
+func (e *providerBindingEnv) Start(*yaml.Node) (Trial, error) {
+	e.trial = &providerBindingTrial{bindErr: e.bindErr}
+	return e.trial, nil
+}
+
+type providerBindingTrial struct {
+	bindErr         error
+	bound           llm.Provider
+	toolsBeforeBind atomic.Bool
+	toolsCalled     atomic.Bool
+}
+
+func (t *providerBindingTrial) BindProvider(provider llm.Provider) error {
+	if t.bindErr != nil {
+		return t.bindErr
+	}
+	t.bound = provider
+	return nil
+}
+func (t *providerBindingTrial) Tools() [][]harness.Tool {
+	t.toolsCalled.Store(true)
+	if t.bound == nil {
+		t.toolsBeforeBind.Store(true)
+	}
+	return nil
+}
+func (*providerBindingTrial) Check(Check) (bool, string) { return false, "no custom checks" }
+func (*providerBindingTrial) Close()                     {}
+
 // Concurrency is a throughput knob, not a correctness one: results must land
 // in scenario order with every trial isolated in its own environment.
 func TestConcurrentTrialsStayOrderedAndIsolated(t *testing.T) {

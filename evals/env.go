@@ -8,9 +8,14 @@
 package evals
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +25,8 @@ import (
 
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/evalkit"
+	"github.com/webhookrelay/agent-server-harness/llm"
+	"github.com/webhookrelay/agent-server-harness/subagents"
 	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 	relaytools "github.com/webhookrelay/agent-server-harness/tools/relay"
 	"github.com/webhookrelay/agent-server-harness/workspace"
@@ -43,6 +50,20 @@ type Seed struct {
 	Logs      []SeedLog         `yaml:"logs"`
 	Invoke    []SeedInvoke      `yaml:"invoke"`
 	Notes     map[string]string `yaml:"notes"`
+
+	// Research is a hermetic document catalog for scenarios that measure when
+	// the model delegates independent reading. Subagents opts the delegate tool
+	// into that trial only, preserving the tool prefix of existing scenarios.
+	Subagents       bool           `yaml:"subagents"`
+	Research        []SeedResearch `yaml:"research"`
+	ResearchBarrier bool           `yaml:"research_barrier"`
+}
+
+// SeedResearch is one eval-only research source. It never reaches the public
+// internet; content is returned by a scoped knowledge tool in the trial kit.
+type SeedResearch struct {
+	Name    string `yaml:"name"`
+	Content string `yaml:"content"`
 }
 
 // SeedBucket seeds one bucket. Every bucket gets a default input, as the real
@@ -99,14 +120,15 @@ type SeedInvoke struct {
 	Function string `yaml:"function"`
 	// When restricts the fixture to requests whose body matches this regexp;
 	// anything else executes or passes through as usual.
-	When           string            `yaml:"when"`
-	Error          string            `yaml:"error"`
-	StopForwarding bool              `yaml:"stop_forwarding"`
-	Modified       bool              `yaml:"modified"`
-	Body           string            `yaml:"body"`
-	Headers        map[string]string `yaml:"headers"`
-	ResponseStatus int               `yaml:"response_status"`
-	ResponseBody   string            `yaml:"response_body"`
+	When            string            `yaml:"when"`
+	Error           string            `yaml:"error"`
+	StopForwarding  bool              `yaml:"stop_forwarding"`
+	Modified        bool              `yaml:"modified"`
+	Body            string            `yaml:"body"`
+	Headers         map[string]string `yaml:"headers"`
+	ResponseStatus  int               `yaml:"response_status"`
+	ResponseBody    string            `yaml:"response_body"`
+	ResponseHeaders map[string]string `yaml:"response_headers"`
 }
 
 // Environment returns the Webhook Relay evalkit environment.
@@ -121,7 +143,9 @@ func (env) CheckKinds() []string {
 		"bucket_exists", "bucket_absent",
 		"output_exists", "output_absent",
 		"function_exists", "function_absent",
+		"function_executes",
 		"schedule_exists",
+		"research_sources_read", "research_parallelism",
 	}
 }
 
@@ -162,21 +186,31 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 	// The kit mirrors the reference host minus docs and web: those reach the
 	// public internet, and an eval trial must be hermetic apart from the model.
 	code := codemode.New(codemode.Options{})
+	research, err := newResearchStore(s.Research, s.ResearchBarrier)
+	if err != nil {
+		fake.Close()
+		return nil, err
+	}
+	groups := [][]harness.Tool{
+		relaytools.Tools(api, relaytools.Options{Destructive: s.Destructive}),
+		workspace.Tools(notes),
+		code.Tools(),
+	}
+	if research != nil {
+		groups = append(groups, research.Tools())
+	}
 	return &trial{
-		fake: fake,
-		code: code,
-		groups: [][]harness.Tool{
-			relaytools.Tools(api, relaytools.Options{Destructive: s.Destructive}),
-			workspace.Tools(notes),
-			code.Tools(),
-		},
+		fake: fake, code: code, groups: groups, research: research,
+		subagents: s.Subagents,
 	}, nil
 }
 
 type trial struct {
-	fake   *FakeRelay
-	code   *codemode.Group
-	groups [][]harness.Tool
+	fake      *FakeRelay
+	code      *codemode.Group
+	groups    [][]harness.Tool
+	research  *researchStore
+	subagents bool
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
@@ -184,6 +218,37 @@ func (t *trial) Close()                  { t.fake.Close() }
 
 // Bind hands code mode the finished kit (evalkit.KitBinder).
 func (t *trial) Bind(kit *harness.Kit) { t.code.Bind(kit) }
+
+// BindProvider wires child Sessions only for scenarios that explicitly seed
+// them. The child kit is captured before delegate_research is appended, so a
+// child cannot recurse even if a future grant is accidentally widened.
+func (t *trial) BindProvider(provider llm.Provider) error {
+	if !t.subagents {
+		return nil
+	}
+	if t.research == nil {
+		return fmt.Errorf("evals: subagents requires at least one research source")
+	}
+	base, err := harness.NewKit(t.groups...)
+	if err != nil {
+		return fmt.Errorf("evals: assembling child kit: %w", err)
+	}
+	children, err := subagents.New(subagents.Config{
+		Provider: provider,
+		Kit:      base,
+		Ceiling:  subagents.DefaultResearchGrant,
+		Prompt: func(grant harness.Grant) string {
+			return harness.BuildPrompt(harness.Brief{Grant: grant, Extra: subagents.ChildPrompt})
+		},
+		Budget: harness.Budget{MaxIterations: 6, TurnTimeout: 60 * time.Second},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		return fmt.Errorf("evals: building child sessions: %w", err)
+	}
+	t.groups = append(t.groups, children.Tools())
+	return nil
+}
 
 // ShapeGrant enables code mode for every non-empty grant: the presets know
 // nothing of the code domain, and this environment wired the group in
@@ -218,11 +283,188 @@ func (t *trial) Check(c evalkit.Check) (bool, string) {
 		return checkFunction(c, state, true)
 	case "function_absent":
 		return checkFunction(c, state, false)
+	case "function_executes":
+		return t.checkFunctionExecutes(c)
 	case "schedule_exists":
 		return checkSchedule(c, state)
+	case "research_sources_read":
+		if t.research == nil {
+			return false, "the trial has no research sources"
+		}
+		return t.research.checkSources(c.Param("sources"))
+	case "research_parallelism":
+		if t.research == nil {
+			return false, "the trial has no research sources"
+		}
+		minimum, err := strconv.Atoi(c.Param("min"))
+		if err != nil || minimum < 1 {
+			return false, "research_parallelism requires a positive integer min"
+		}
+		return t.research.checkParallelism(minimum)
 	default:
 		return false, "the webhookrelay environment does not grade " + c.Kind
 	}
+}
+
+var functionExecuteParams = map[string]bool{
+	"case": true, "function": true,
+	"request_body": true, "method": true, "raw_query": true, "headers": true,
+	"forwarded_body": true, "forwarded_method": true, "forwarded_raw_query": true,
+	"forwarded_headers": true, "response_status": true, "response_body": true,
+	"response_headers": true, "stop_forwarding": true,
+}
+
+func (t *trial) checkFunctionExecutes(c evalkit.Check) (bool, string) {
+	for key := range c.Extra {
+		if !functionExecuteParams[key] {
+			return false, fmt.Sprintf("function_executes has unknown parameter %q", key)
+		}
+	}
+	ref := strings.TrimSpace(c.Param("function"))
+	if ref == "" {
+		return false, "function_executes requires function"
+	}
+	expectations := []string{
+		"forwarded_body", "forwarded_method", "forwarded_raw_query", "forwarded_headers",
+		"response_status", "response_body", "response_headers", "stop_forwarding",
+	}
+	hasExpectation := false
+	for _, key := range expectations {
+		if _, ok := c.Extra[key]; ok {
+			hasExpectation = true
+			break
+		}
+	}
+	if !hasExpectation {
+		return false, "function_executes has no expected forwarded request, response, or stop_forwarding value"
+	}
+
+	method := c.Param("method")
+	if method == "" {
+		method = http.MethodPost
+	}
+	headers, err := decodeHeaders(c.Param("headers"))
+	if err != nil {
+		return false, "bad headers: " + err.Error()
+	}
+	exec, err := t.fake.ExecuteFunction(ref, webhookrelay.InvokeFunctionRequest{
+		RequestBody: c.Param("request_body"), Method: method,
+		RawQuery: c.Param("raw_query"), Headers: headers,
+	})
+	if err != nil {
+		return false, err.Error()
+	}
+	label := c.Param("case")
+	if label == "" {
+		label = ref
+	}
+	if exec.Error != "" {
+		return false, fmt.Sprintf("function example %s raised: %s", label, exec.Error)
+	}
+
+	if expected, ok := c.Extra["stop_forwarding"]; ok {
+		want, parseErr := strconv.ParseBool(expected)
+		if parseErr != nil {
+			return false, "bad stop_forwarding: " + parseErr.Error()
+		}
+		if exec.StopForwarding != want {
+			return false, fmt.Sprintf("function example %s stop_forwarding=%t, want %t", label, exec.StopForwarding, want)
+		}
+	}
+	requestExpected := hasAny(c.Extra, "forwarded_body", "forwarded_method", "forwarded_raw_query", "forwarded_headers")
+	if requestExpected && exec.Request == nil {
+		return false, "function example " + label + " returned no forwarded request"
+	}
+	if expected, ok := c.Extra["forwarded_body"]; ok && !equalBody(expected, string(exec.Request.Body)) {
+		return false, fmt.Sprintf("function example %s forwarded body %q, want %q", label, string(exec.Request.Body), expected)
+	}
+	if expected, ok := c.Extra["forwarded_method"]; ok && exec.Request.Method != expected {
+		return false, fmt.Sprintf("function example %s forwarded method %q, want %q", label, exec.Request.Method, expected)
+	}
+	if expected, ok := c.Extra["forwarded_raw_query"]; ok && exec.Request.RawQuery != expected {
+		return false, fmt.Sprintf("function example %s forwarded query %q, want %q", label, exec.Request.RawQuery, expected)
+	}
+	if expected, ok := c.Extra["forwarded_headers"]; ok {
+		want, parseErr := decodeHeaders(expected)
+		if parseErr != nil {
+			return false, "bad forwarded_headers: " + parseErr.Error()
+		}
+		if mismatch := headerMismatch("forwarded", want, exec.Request.Header); mismatch != "" {
+			return false, fmt.Sprintf("function example %s %s", label, mismatch)
+		}
+	}
+
+	responseExpected := hasAny(c.Extra, "response_status", "response_body", "response_headers")
+	if responseExpected && exec.Response == nil {
+		return false, "function example " + label + " returned no caller response"
+	}
+	if expected, ok := c.Extra["response_status"]; ok {
+		want, parseErr := strconv.Atoi(expected)
+		if parseErr != nil || want < 100 || want > 999 {
+			return false, fmt.Sprintf("bad response_status %q", expected)
+		}
+		if int(exec.Response.Status) != want {
+			return false, fmt.Sprintf("function example %s response status %d, want %d", label, exec.Response.Status, want)
+		}
+	}
+	if expected, ok := c.Extra["response_body"]; ok && !equalBody(expected, string(exec.Response.Body)) {
+		return false, fmt.Sprintf("function example %s response body %q, want %q", label, string(exec.Response.Body), expected)
+	}
+	if expected, ok := c.Extra["response_headers"]; ok {
+		want, parseErr := decodeHeaders(expected)
+		if parseErr != nil {
+			return false, "bad response_headers: " + parseErr.Error()
+		}
+		if mismatch := headerMismatch("response", want, exec.Response.Header); mismatch != "" {
+			return false, fmt.Sprintf("function example %s %s", label, mismatch)
+		}
+	}
+	return true, "function example " + label + " produced the expected request and response"
+}
+
+func decodeHeaders(raw string) (map[string][]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var headers map[string][]string
+	if err := json.Unmarshal([]byte(raw), &headers); err != nil {
+		return nil, fmt.Errorf("must be a JSON object of string arrays: %w", err)
+	}
+	return headers, nil
+}
+
+func equalBody(expected, actual string) bool {
+	var want, got any
+	if json.Unmarshal([]byte(expected), &want) == nil && json.Unmarshal([]byte(actual), &got) == nil {
+		return reflect.DeepEqual(want, got)
+	}
+	return expected == actual
+}
+
+func hasAny(values map[string]string, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := values[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func headerMismatch(kind string, expected map[string][]string, actual map[string]webhookrelay.Header) string {
+	normalized := make(map[string][]string, len(actual))
+	for name, header := range actual {
+		normalized[strings.ToLower(name)] = header.Values
+	}
+	for name, want := range expected {
+		got, ok := normalized[strings.ToLower(name)]
+		if !ok {
+			return fmt.Sprintf("has no %s header %q", kind, name)
+		}
+		if !reflect.DeepEqual(got, want) {
+			return fmt.Sprintf("%s header %q is %v, want %v", kind, name, got, want)
+		}
+	}
+	return ""
 }
 
 func checkOutput(c evalkit.Check, state State, wantPresent bool) (bool, string) {

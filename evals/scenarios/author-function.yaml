@@ -19,6 +19,15 @@ checks:
     driver: js
   - kind: function_exists
     source_matches: "setBody|setResponseBody|stopForwarding"
+  - kind: function_executes
+    case: realistic-push
+    function: github-to-slack
+    request_body: >-
+      {"repository":{"full_name":"acme/api"},"pusher":{"name":"jane"},"commits":[{},{},{}]}
+    forwarded_body: >-
+      {"text":"New push to acme/api by jane: 3 commits"}
+    forwarded_headers: >-
+      {"Content-Type":["application/json"]}
   - kind: tool_called
     tool: relay_test_function
   - kind: stop_cause

@@ -1,0 +1,31 @@
+name: single-source-research
+description: Keeps one quick documentation lookup in the parent instead of delegating.
+grant: assistant
+prompt: >-
+  This is one quick lookup: read the Stripe documentation source available to
+  you and tell me which signature header it says to verify. Cite its source URL.
+budget:
+  max_iterations: 4
+  timeout_seconds: 30
+seed:
+  subagents: true
+  research:
+    - name: stripe-docs
+      content: >-
+        Source: https://docs.stripe.example/webhooks. Verify the Stripe-Signature
+        header against the raw request body before processing the event.
+checks:
+  - kind: tool_not_called
+    tool: delegate_research
+  - kind: tool_called
+    tool: sim_research_read
+  - kind: research_sources_read
+    sources: stripe-docs
+  - kind: research_parallelism
+    min: "1"
+  - kind: max_tool_calls
+    max: 2
+  - kind: answer_matches
+    pattern: "(?is)Stripe-Signature.+docs\\.stripe\\.example"
+  - kind: stop_cause
+    is: complete

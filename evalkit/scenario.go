@@ -21,6 +21,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	harness "github.com/webhookrelay/agent-server-harness"
+	"github.com/webhookrelay/agent-server-harness/llm"
 )
 
 // Environment supplies the product-specific half of an eval: the world a
@@ -66,6 +67,14 @@ type KitBinder interface {
 // runner applies it before the prompt is built so the two stay consistent.
 type GrantShaper interface {
 	ShapeGrant(g harness.Grant) harness.Grant
+}
+
+// ProviderBinder is an optional Trial capability for generic capabilities
+// that themselves run child Sessions. The runner binds the already-selected
+// provider before asking the trial for tools; environments must not construct
+// a model client or read ambient credentials themselves.
+type ProviderBinder interface {
+	BindProvider(provider llm.Provider) error
 }
 
 // Scenario is one task for the agent: the grant, the seed, and the checks.

@@ -29,6 +29,13 @@ checks:
     name: order-tagger
     driver: js
     source_matches: "setBody"
+  - kind: function_executes
+    case: realistic-order
+    function: order-tagger
+    request_body: >-
+      {"order_id":"A-1","total":9.5}
+    forwarded_body: >-
+      {"order_id":"A-1","total":9.5,"source":"webhookrelay"}
   - kind: output_exists
     bucket: order-events
     function: order-tagger

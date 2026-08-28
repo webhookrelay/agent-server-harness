@@ -24,16 +24,17 @@ const jsTimeout = 2 * time.Second
 //
 // The exposed surface mirrors the documented function API — r.body /
 // r.headers / r.method / r.path to read, r.setBody / r.setHeader /
-// r.setMethod / r.setPath to rewrite, r.setResponseBody / r.setResponseStatus
-// to answer, r.stopForwarding() to drop, cfg.get for secrets — close enough
+// r.setMethod / r.setPath to rewrite, r.setResponseBody / r.setResponseStatus /
+// r.setResponseHeader to answer, r.stopForwarding() to drop, cfg.get for secrets — close enough
 // for grading the write-test-fix workflow, without claiming byte-for-byte
 // parity with the production runtime.
 func executeJS(source string, req webhookrelay.InvokeFunctionRequest) (out *webhookrelay.ExecuteResponse) {
 	state := &jsState{
-		body:    req.RequestBody,
-		method:  req.Method,
-		query:   req.RawQuery,
-		headers: map[string]string{},
+		body:            req.RequestBody,
+		method:          req.Method,
+		query:           req.RawQuery,
+		headers:         map[string]string{},
+		responseHeaders: map[string]string{},
 	}
 	for name, values := range req.Headers {
 		if len(values) > 0 {
@@ -88,9 +89,10 @@ type jsState struct {
 	pathModified    bool
 	headersModified bool
 
-	responseBody   string
-	responseStatus int64
-	responseSet    bool
+	responseBody    string
+	responseStatus  int64
+	responseHeaders map[string]string
+	responseSet     bool
 
 	stopForwarding bool
 }
@@ -129,6 +131,10 @@ func bindRuntime(vm *goja.Runtime, s *jsState) error {
 		}),
 		r.Set("setResponseStatus", func(code int64) {
 			s.responseStatus = code
+			s.responseSet = true
+		}),
+		r.Set("setResponseHeader", func(name, value string) {
+			s.responseHeaders[name] = value
 			s.responseSet = true
 		}),
 		r.Set("stopForwarding", func() { s.stopForwarding = true }),
@@ -178,9 +184,14 @@ func (s *jsState) result(out *webhookrelay.ExecuteResponse) *webhookrelay.Execut
 		if status == 0 {
 			status = 200
 		}
+		responseHeaders := make(map[string]webhookrelay.Header, len(s.responseHeaders))
+		for name, value := range s.responseHeaders {
+			responseHeaders[name] = webhookrelay.Header{Values: []string{value}}
+		}
 		out.Response = &webhookrelay.Response{
 			Status: int32(status),
 			Body:   []byte(s.responseBody),
+			Header: responseHeaders,
 		}
 	}
 	return out
