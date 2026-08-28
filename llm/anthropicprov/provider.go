@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -38,6 +39,10 @@ type Config struct {
 	Effort string
 	// Timeout bounds one inference call. Zero uses the SDK default.
 	Timeout time.Duration
+	// BaseURL and HTTPClient are optional host-injected transport seams. They
+	// are primarily useful for compatible gateways and deterministic tests.
+	BaseURL    string
+	HTTPClient *http.Client
 }
 
 // Provider is a concurrency-safe llm.Provider.
@@ -56,6 +61,12 @@ func New(cfg Config) *Provider {
 	}
 	if cfg.Timeout > 0 {
 		opts = append(opts, option.WithRequestTimeout(cfg.Timeout))
+	}
+	if cfg.BaseURL != "" {
+		opts = append(opts, option.WithBaseURL(cfg.BaseURL))
+	}
+	if cfg.HTTPClient != nil {
+		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
 	}
 	model := cfg.Model
 	if model == "" {
@@ -77,6 +88,18 @@ func (p *Provider) Name() string { return "anthropic/" + p.model }
 
 // Infer runs one turn to completion.
 func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	params, err := p.params(req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := p.client.Messages.New(ctx, params)
+	if err != nil {
+		return nil, classifyError(err)
+	}
+	return responseFromMessage(resp)
+}
+
+func (p *Provider) params(req llm.Request) (anthropic.MessageNewParams, error) {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
@@ -84,7 +107,7 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 
 	messages, err := toAnthropicMessages(req.Messages)
 	if err != nil {
-		return nil, err
+		return anthropic.MessageNewParams{}, err
 	}
 	// Two breakpoints: the system prompt (below) covers the fixed prefix, and
 	// the latest user message covers everything the conversation has
@@ -113,11 +136,10 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 		params.OutputConfig = anthropic.OutputConfigParam{Effort: p.effort}
 	}
 
-	resp, err := p.client.Messages.New(ctx, params)
-	if err != nil {
-		return nil, classifyError(err)
-	}
+	return params, nil
+}
 
+func responseFromMessage(resp *anthropic.Message) (*llm.Response, error) {
 	out := &llm.Response{
 		StopReason: fromAnthropicStopReason(resp.StopReason),
 		Usage: llm.Usage{

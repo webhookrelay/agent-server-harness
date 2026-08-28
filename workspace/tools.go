@@ -87,7 +87,7 @@ func read(w *Workspace) harness.Tool {
 
 			body, note := slice(entry.Content, a.FromLine, a.Lines)
 			var b strings.Builder
-			if entry.Origin == FromHost {
+			if entry.Origin != FromAgent {
 				b.WriteString(untrusted)
 			}
 			fmt.Fprintf(&b, "%s (%d bytes, from %s)%s\n\n", entry.Path, entry.Size(), entry.Origin, note)

@@ -41,6 +41,9 @@ const (
 	FromHost Origin = "host"
 	// FromAgent marks content the agent wrote itself.
 	FromAgent Origin = "agent"
+	// FromTool marks output spilled from a tool call. It may contain customer or
+	// internet-controlled text, so reads carry the untrusted-content banner.
+	FromTool Origin = "tool"
 )
 
 // Entry is one stored file.
@@ -112,6 +115,12 @@ func (w *Workspace) Seed(p, content string) error { return w.put(p, content, Fro
 
 // Write stores agent-authored content.
 func (w *Workspace) Write(p, content string) error { return w.put(p, content, FromAgent) }
+
+// StoreToolOutput stores content produced by a tool. It is separate from Write
+// because the origin decides whether notes_read labels the content untrusted.
+func (w *Workspace) StoreToolOutput(p, content string) error {
+	return w.put(p, content, FromTool)
+}
 
 func (w *Workspace) put(p, content string, origin Origin) error {
 	key, err := Clean(p)
