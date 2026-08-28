@@ -22,6 +22,9 @@ const (
 	DomainWeb       Domain = "web"       // the open internet
 	DomainNotes     Domain = "notes"     // the session workspace
 	DomainPlaybooks Domain = "playbooks" // loaded skills
+	DomainMemory    Domain = "memory"    // tenant-scoped facts and goals across sessions
+	DomainKnowledge Domain = "knowledge" // host-authorized reference material
+	DomainAgents    Domain = "agents"    // bounded child sessions
 )
 
 // Access is a bit mask of what may be done in a domain. Masks compose, so a

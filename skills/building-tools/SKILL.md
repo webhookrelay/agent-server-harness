@@ -44,6 +44,13 @@ so a half-built tool fails at startup rather than at 3am.
 | `web` | the open internet |
 | `notes` | the agent's own workspace |
 | `playbooks` | loaded skills |
+| `memory` | tenant-scoped persistent facts and goals |
+| `knowledge` | host-authorized cached reference catalogs |
+| `agents` | permission to spend model calls on bounded child sessions |
+
+Package-local capabilities may declare their own domains (`files` in
+`tools/fs`, `code` in `tools/codemode`). Add a root domain only when it is a
+host-wide operator decision shared outside one tool package.
 
 | Access | Means |
 |---|---|

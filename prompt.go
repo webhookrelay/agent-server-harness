@@ -22,6 +22,10 @@ type Brief struct {
 	Playbooks []Playbook
 	// Workspace, when true, tells the agent it has a scratch space.
 	Workspace bool
+	// Identity is trusted, host-authored identity.md/soul.md content: product
+	// voice, role, and canonical knowledge sources. Load it at host startup; do
+	// not put user uploads or model-authored text here.
+	Identity string
 	// Context is optional background about who the agent is acting for, e.g.
 	// "team acme-corp, Startup plan". Never put credentials here.
 	Context string
@@ -104,6 +108,10 @@ something they may already have given you.`
 func BuildPrompt(b Brief) string {
 	var out strings.Builder
 	out.WriteString(opening)
+	if b.Identity != "" {
+		out.WriteString("\n\n## Host identity\n\n")
+		out.WriteString(b.Identity)
+	}
 
 	if b.Grant.Permits(Need(DomainFunctions, Change)) {
 		out.WriteString("\n\n")

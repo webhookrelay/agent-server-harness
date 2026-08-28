@@ -110,6 +110,8 @@ func readEverything() []Scope {
 		Need(DomainWeb, See|Run),
 		Need(DomainNotes, See|Change|Drop),
 		Need(DomainPlaybooks, See),
+		Need(DomainMemory, See),
+		Need(DomainKnowledge, See),
 	}
 }
 
@@ -130,6 +132,8 @@ var (
 		Need(DomainRouting, Change),
 		Need(DomainFunctions, Change|Run),
 		Need(DomainSchedules, Change),
+		Need(DomainMemory, Change),
+		Need(DomainAgents, Run),
 	).named("assistant")
 
 	// Custodian adds destruction. Intended for a supervised session — pair it
@@ -138,6 +142,7 @@ var (
 		Need(DomainRouting, Drop),
 		Need(DomainFunctions, Drop),
 		Need(DomainSchedules, Drop),
+		Need(DomainMemory, Drop),
 	).named("custodian")
 )
 
