@@ -206,4 +206,6 @@ Carried deliberately, listed in `PLAN.md` §11 with the phase that resolves them
   attempted.
 - Streaming is implemented in `openaiprov` only; `anthropicprov` still
   collects a full turn before the loop sees it.
-- Scopes are argument-blind — a guard can inspect `Call.Args`, and none does.
+- Scopes are argument-blind by design; the `Restrict` guard closes the gap
+  opt-in with deny-only argument rules ("may delete buckets, never prod-*").
+  Hosts that install no rules keep the old behaviour.

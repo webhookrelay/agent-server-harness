@@ -302,9 +302,9 @@ hand gets an accurate description of it for free.
       conformance suites + `observe` metrics/logging + `agenteval` CLI
 
 **Phase 3 — depth**
-- [ ] Argument-level classification in a guard, using `Call.Args` — the
-      opencode-style `(permission, pattern)` ruleset, as a guard over the
-      typed Grant, not a replacement for it
+- [x] Argument-level classification in a guard, using `Call.Args` — the
+      `Restrict` guard: deny-only wildcard rules over tool name and argument
+      values, layered over the typed Grant, never widening it
 - [ ] Mid-turn message queueing (steer/queue promoted at iteration
       boundaries, as in opencode's v2 runner)
 - [ ] Subagents as child sessions: a task tool spawning a session whose

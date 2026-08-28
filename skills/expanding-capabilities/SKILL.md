@@ -132,6 +132,7 @@ A guard is the right tool when the behaviour applies to *every* call:
 | Want | Guard |
 |---|---|
 | Approval before an over-grant call | `AskFirst`, or your own that widens `call.Grant` |
+| Argument-level denial ("never touch prod-*") | `Restrict` with `ArgRule`s — deny-only, layered over the grant |
 | Audit trail | `Record` |
 | Per-call timeout | `LimitDuration` |
 | Rate limiting | yours — count by `call.Tool`, refuse over the limit |
