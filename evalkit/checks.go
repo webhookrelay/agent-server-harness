@@ -139,12 +139,15 @@ func evaluate(ctx context.Context, c Check, facts *trialFacts, envTrial Trial, j
 			return n <= c.Max, fmt.Sprintf("%d total executed tool calls, limit %d", n, c.Max)
 		case "cache_hit_above":
 			ratio := cacheHitRate(facts.inputTokens, facts.cacheRead)
-			detail := fmt.Sprintf("cache hit %.0f%% (%d read / %d input), floor %.0f%%",
+			detail := fmt.Sprintf("cache hit %.1f%% (%d read / %d input), floor %.1f%%",
 				ratio*100, facts.cacheRead, facts.inputTokens, c.Ratio*100)
 			if facts.cacheRead == 0 {
 				detail = "the provider reported no cache reads at all — " + detail
 			}
 			return ratio >= c.Ratio, detail
+		case "max_uncached_input_tokens":
+			n := uncachedInputTokens(facts.inputTokens, facts.cacheRead)
+			return n <= c.Max, fmt.Sprintf("%d uncached input tokens, limit %d", n, c.Max)
 		case "judge":
 			return runJudge(ctx, c, facts, judge)
 		default:

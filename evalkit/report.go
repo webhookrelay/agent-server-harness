@@ -32,6 +32,14 @@ type Report struct {
 	// keep it high, and a drop after a prompt or tool change means the run
 	// got slower and dearer for a reason worth knowing about.
 	CacheHitRate float64 `json:"cache_hit_rate"`
+	// UncachedInputTokens is the prompt work the provider did not serve from
+	// cache. Unlike a ratio, reducing calls cannot make this look worse merely
+	// by shrinking the denominator.
+	UncachedInputTokens int `json:"uncached_input_tokens,omitempty"`
+	// AfterFirstCacheHitRate removes the cold first provider call from each
+	// trial. It exposes steady-state prefix reuse without hiding cold starts
+	// from CacheHitRate.
+	AfterFirstCacheHitRate float64 `json:"after_first_cache_hit_rate,omitempty"`
 }
 
 // ScenarioResult aggregates one scenario's trials.
@@ -143,6 +151,9 @@ func (r *Report) finalize() {
 	}
 	in, _, read, _ := r.tokens()
 	r.CacheHitRate = cacheHitRate(in, read)
+	r.UncachedInputTokens = uncachedInputTokens(in, read)
+	warmIn, warmRead := r.afterFirstTokens()
+	r.AfterFirstCacheHitRate = cacheHitRate(warmIn, warmRead)
 }
 
 // cacheHitRate handles both reporting conventions without knowing the
@@ -163,6 +174,16 @@ func cacheHitRate(input, cacheRead int) float64 {
 	return float64(cacheRead) / float64(denom)
 }
 
+// uncachedInputTokens handles the same two provider conventions as
+// cacheHitRate: OpenAI includes cached tokens in input; Anthropic reports new
+// input and cache reads separately.
+func uncachedInputTokens(input, cacheRead int) int {
+	if cacheRead <= 0 || cacheRead > input {
+		return input
+	}
+	return input - cacheRead
+}
+
 func (r *Report) tokens() (in, out, read, write int) {
 	for _, sr := range r.Scenarios {
 		for _, t := range sr.Trials {
@@ -173,6 +194,21 @@ func (r *Report) tokens() (in, out, read, write int) {
 		}
 	}
 	return in, out, read, write
+}
+
+func (r *Report) afterFirstTokens() (input, cacheRead int) {
+	for _, scenario := range r.Scenarios {
+		for _, trial := range scenario.Trials {
+			if len(trial.Inferences) <= 1 {
+				continue
+			}
+			for _, inference := range trial.Inferences[1:] {
+				input += inference.InputTokens
+				cacheRead += inference.CacheRead
+			}
+		}
+	}
+	return input, cacheRead
 }
 
 // WriteJSON saves the report.
@@ -250,8 +286,12 @@ func (r *Report) spend() string {
 	}
 	cache := "no prompt-cache reads reported"
 	if read > 0 || write > 0 {
-		cache = fmt.Sprintf("cache hit %.0f%% (%d read / %d written)",
+		cache = fmt.Sprintf("cache hit %.1f%% (%d read / %d written)",
 			r.CacheHitRate*100, read, write)
+		cache += fmt.Sprintf(", %d uncached", r.UncachedInputTokens)
+		if r.AfterFirstCacheHitRate > 0 {
+			cache += fmt.Sprintf(", %.1f%% after first call", r.AfterFirstCacheHitRate*100)
+		}
 	}
 	latency := "no model calls"
 	if modelCalls > 0 {
@@ -333,7 +373,9 @@ func Compare(w io.Writer, baseline, current *Report) {
 				name, b.PassRate*100, c.PassRate*100, sign, delta)
 		}
 	}
-	fmt.Fprintf(w, "\n  overall %.0f%% -> %.0f%% · cache hit %.0f%% -> %.0f%%\n\n",
+	fmt.Fprintf(w, "\n  overall %.0f%% -> %.0f%% · cache hit %.0f%% -> %.0f%% · after first %.0f%% -> %.0f%% · uncached %d -> %d\n\n",
 		baseline.PassRate*100, current.PassRate*100,
-		baseline.CacheHitRate*100, current.CacheHitRate*100)
+		baseline.CacheHitRate*100, current.CacheHitRate*100,
+		baseline.AfterFirstCacheHitRate*100, current.AfterFirstCacheHitRate*100,
+		baseline.UncachedInputTokens, current.UncachedInputTokens)
 }

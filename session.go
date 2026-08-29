@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -89,10 +90,8 @@ type Setup struct {
 	// not guess the model's window. See CompactPolicy.
 	Compact *CompactPolicy
 
-	// SessionID names the conversation, for logs and for provider prompt-cache
-	// routing (llm.Request.CacheKey). Empty means one is generated, which is
-	// right for a fresh conversation; a session resumed from a store should
-	// keep its stored id so its cache affinity survives the restart.
+	// SessionID names the conversation in logs. Empty means one is generated;
+	// a session resumed from a store should keep its stored id.
 	SessionID string
 
 	// History seeds the conversation, for a session resumed from a store.
@@ -188,10 +187,11 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 		setup:  setup,
 		budget: budget.withDefaults(),
 		grant:  setup.Grant,
-		log:    setup.Logger.With("grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
-		in:     make(chan string, 16),
-		out:    make(chan Event, 32),
-		widen:  make(chan Scope, 4),
+		log: setup.Logger.With("session_id", setup.SessionID,
+			"grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
+		in:    make(chan string, 16),
+		out:   make(chan Event, 32),
+		widen: make(chan Scope, 4),
 		// The seed is copied so a caller reusing its slice cannot mutate a
 		// running conversation.
 		history: append([]llm.Message(nil), setup.History...),
@@ -429,7 +429,6 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			Messages:  s.history,
 			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
-			CacheKey:  s.setup.SessionID,
 		}, func(delta string) {
 			s.emit(Event{Type: EventTextDelta, Text: delta, Iteration: iteration})
 		}, totals)
@@ -672,6 +671,9 @@ func (s *Session) infer(ctx context.Context, req llm.Request, totals *UsageTotal
 // waiting on the provider, not stuck. When the provider can stream and a
 // delta consumer is given, text arrives as it generates.
 func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(string), totals *UsageTotals) (*llm.Response, error) {
+	if req.CacheKey == "" {
+		req.CacheKey = promptCacheKey(req.System, req.Tools)
+	}
 	streamer, canStream := s.setup.Provider.(llm.Streamer)
 	var lastErr error
 	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
@@ -719,6 +721,26 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 		}
 	}
 	return nil, fmt.Errorf("inference failed after %d attempts: %w", s.setup.Retries+1, lastErr)
+}
+
+// promptCacheKey groups requests by the exact stable prefix the harness owns:
+// system instructions and tool definitions. Conversation IDs fragment that
+// group across otherwise identical sessions; user content is still matched by
+// the provider's exact-prefix cache and is never included in this identifier.
+func promptCacheKey(system string, tools []llm.ToolDef) string {
+	h := sha256.New()
+	write := func(value string) {
+		fmt.Fprintf(h, "%d:", len(value))
+		_, _ = h.Write([]byte(value))
+	}
+	write(system)
+	for _, tool := range tools {
+		write(tool.Name)
+		write(tool.Description)
+		write(string(tool.Schema))
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("harness-%x", sum[:16])
 }
 
 func (s *Session) recordInference(trace InferenceTrace, totals *UsageTotals) {

@@ -468,6 +468,12 @@ func headerMismatch(kind string, expected map[string][]string, actual map[string
 }
 
 func checkOutput(c evalkit.Check, state State, wantPresent bool) (bool, string) {
+	for key := range c.Extra {
+		if key != "bucket" && key != "name" && key != "destination" &&
+			key != "function" && key != "disabled" {
+			return false, fmt.Sprintf("%s has unknown parameter %q", c.Kind, key)
+		}
+	}
 	re, err := regexp.Compile(c.Param("destination"))
 	if err != nil {
 		return false, "bad destination pattern: " + err.Error()
@@ -486,6 +492,15 @@ func checkOutput(c evalkit.Check, state State, wantPresent bool) (bool, string) 
 			return false, fmt.Sprintf("no function named %q exists to be attached", fnName)
 		}
 	}
+	wantDisabled := false
+	hasDisabled := false
+	if raw, ok := c.Extra["disabled"]; ok {
+		wantDisabled, err = strconv.ParseBool(raw)
+		if err != nil {
+			return false, "bad disabled: " + err.Error()
+		}
+		hasDisabled = true
+	}
 	for _, b := range state.Buckets {
 		if bucket := c.Param("bucket"); bucket != "" && b.Name != bucket {
 			continue
@@ -498,6 +513,9 @@ func checkOutput(c evalkit.Check, state State, wantPresent bool) (bool, string) 
 				continue
 			}
 			if wantFunctionID != "" && o.FunctionID != wantFunctionID {
+				continue
+			}
+			if hasDisabled && o.Disabled != wantDisabled {
 				continue
 			}
 			if wantPresent {

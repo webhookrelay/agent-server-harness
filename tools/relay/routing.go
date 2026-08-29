@@ -155,13 +155,15 @@ func createOutput(api *webhookrelay.API) harness.Tool {
 		Purpose: "Add a destination to a bucket. Everything the bucket receives is forwarded " +
 			"to it; add several to fan out. Set internal to true when the destination is " +
 			"on localhost or a private network, which requires a running relay agent at " +
-			"the other end.",
+			"the other end. To attach a function, function_id must be its ID, never its " +
+			"name; reuse the ID returned by relay_create_function or read it with " +
+			"relay_function.",
 		Params: harness.Object(
 			harness.Text("bucket", "The bucket name or ID.").Required(),
 			harness.Text("name", "Short name for this destination, e.g. 'slack'.").Required(),
 			harness.Text("destination", "The full destination URL.").Required(),
 			harness.Text("function_id",
-				"Optional function ID that transforms requests just before this destination sees them."),
+				"Optional function ID—not its name—that transforms requests just before this destination sees them. Use the ID returned by relay_create_function or relay_function."),
 			harness.Flag("internal", "True when the destination is on localhost or a private network."),
 			harness.Flag("lock_path", "True prevents the request path from extending the destination URL."),
 			harness.Number("timeout", "Optional destination response timeout, in seconds."),

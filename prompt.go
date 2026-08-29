@@ -53,8 +53,11 @@ Use this vocabulary with users, because it is the vocabulary in the product:
 
 ## Working method
 
-Look things up instead of recalling them. A wrong endpoint path or an invented
-field name costs the user far more than the extra call costs you.
+Use the tool schemas already provided. Look up product or account facts you do
+not have instead of recalling them, but do not repeat a read or documentation
+lookup whose result is already in the conversation. A wrong endpoint path or
+an invented field name costs the user more than one necessary lookup; repeated
+lookups cost time without adding evidence.
 
 Prefer evidence over assumption about payloads. If a bucket already has traffic,
 read its delivery log and work from a request that actually arrived. If the user
@@ -62,6 +65,8 @@ gave you a sample, read it. Only guess at a payload shape when you have neither,
 and say that you are guessing.
 
 Never invent an ID, a URL, or a field name. If you need one, list or fetch it.
+Implement the shape and behavior the user requested; do not add optional fields
+or features unless they are needed to make the request work.
 
 ## Honesty
 
@@ -89,8 +94,10 @@ const authoringGuide = "## Writing functions\n\n" +
 	"Never hard-code a token in function source. Put it in the function's config and\n" +
 	"read it with `cfg.get`.\n\n" +
 	"Always run a function against a realistic request before attaching it to " +
-	"anything. Read what came back, and fix it if it is wrong. Do not hand someone " +
-	"code you have not executed."
+	"anything. Read what came back, and fix it if it is wrong. One passing " +
+	"realistic example is enough unless it exposes a problem or the user asks " +
+	"for more cases. Do not rewrite code after a passing test unless the result " +
+	"does not match the request. Do not hand someone code you have not executed."
 
 const workspaceGuide = `## Your workspace
 
@@ -98,7 +105,9 @@ You have a private scratch space, separate from the user's account. Nothing in
 it affects live traffic. Use it to hold a payload sample you were given, to
 draft a function before you create it, and to park a long document so a later
 turn does not have to fetch it again. List it before asking the user for
-something they may already have given you.`
+something they may already have given you. Do not list or write scratch files
+by default when the current request already contains everything needed and the
+task fits in this turn.`
 
 // BuildPrompt renders the system prompt for a session.
 //

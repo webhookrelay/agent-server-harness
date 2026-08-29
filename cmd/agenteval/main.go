@@ -32,6 +32,7 @@ import (
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/evalkit"
 	"github.com/webhookrelay/agent-server-harness/evals"
+	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/llm/openaiprov"
 	"github.com/webhookrelay/agent-server-harness/observe"
 )
@@ -47,6 +48,8 @@ Flags for run:
   -base-url URL    OpenAI-compatible API root (or EVAL_LLM_BASE_URL)
   -model NAME      model id (or EVAL_LLM_MODEL)
   -token KEY       bearer token (or EVAL_LLM_TOKEN)
+  -effort LEVEL    optional reasoning effort: none, low, medium or high
+  -thinking-tokens N optional vLLM reasoning-token cap
   -scenarios DIR   scenario directory (default evals/scenarios)
   -filter SUBSTR   only scenarios whose name contains SUBSTR
   -trials N        trials per scenario (default 1; use 3+ when a number matters)
@@ -54,6 +57,7 @@ Flags for run:
   -steps N         default per-turn iteration cap (default 16)
   -timeout D       per-turn wall clock (default 5m)
   -judge-model M   separate judge model id (default: same as -model)
+  -skip-judge      do not run model-graded checks (they must be optional)
   -out FILE        write the JSON report here (default eval-report.json)
   -metrics ADDR    serve Prometheus metrics on ADDR (e.g. :9090) for the run
   -v               stream tool calls to stderr as they happen
@@ -92,25 +96,30 @@ func main() {
 }
 
 type options struct {
-	baseURL     string
-	model       string
-	token       string
-	scenarios   string
-	filter      string
-	trials      int
-	concurrency int
-	steps       int
-	timeout     time.Duration
-	judgeModel  string
-	out         string
-	metrics     string
-	verbose     bool
+	baseURL        string
+	model          string
+	token          string
+	effort         string
+	thinkingTokens int
+	scenarios      string
+	filter         string
+	trials         int
+	concurrency    int
+	steps          int
+	timeout        time.Duration
+	judgeModel     string
+	skipJudge      bool
+	out            string
+	metrics        string
+	verbose        bool
 }
 
 func (o *options) bind(fs *flag.FlagSet) {
 	fs.StringVar(&o.baseURL, "base-url", os.Getenv("EVAL_LLM_BASE_URL"), "OpenAI-compatible API root")
 	fs.StringVar(&o.model, "model", os.Getenv("EVAL_LLM_MODEL"), "model id")
 	fs.StringVar(&o.token, "token", os.Getenv("EVAL_LLM_TOKEN"), "bearer token")
+	fs.StringVar(&o.effort, "effort", os.Getenv("EVAL_LLM_EFFORT"), "optional reasoning effort")
+	fs.IntVar(&o.thinkingTokens, "thinking-tokens", 0, "optional vLLM reasoning-token cap")
 	fs.StringVar(&o.scenarios, "scenarios", defaultScenarioDir(), "scenario directory")
 	fs.StringVar(&o.filter, "filter", "", "only scenarios whose name contains this")
 	fs.IntVar(&o.trials, "trials", 1, "trials per scenario")
@@ -118,6 +127,7 @@ func (o *options) bind(fs *flag.FlagSet) {
 	fs.IntVar(&o.steps, "steps", 16, "default per-turn iteration cap")
 	fs.DurationVar(&o.timeout, "timeout", 5*time.Minute, "per-turn wall clock")
 	fs.StringVar(&o.judgeModel, "judge-model", "", "judge model id (defaults to -model)")
+	fs.BoolVar(&o.skipJudge, "skip-judge", false, "skip model-graded checks; non-optional judge checks fail")
 	fs.StringVar(&o.out, "out", "eval-report.json", "JSON report path")
 	fs.StringVar(&o.metrics, "metrics", "", "serve Prometheus metrics on this address during the run")
 	fs.BoolVar(&o.verbose, "v", false, "stream tool calls to stderr")
@@ -164,6 +174,13 @@ func runEvals(args []string) error {
 	if o.baseURL == "" || o.model == "" {
 		return fmt.Errorf("a model endpoint is required: -base-url and -model (or EVAL_LLM_BASE_URL / EVAL_LLM_MODEL)")
 	}
+	if o.effort != "" && o.effort != "none" && o.effort != "low" &&
+		o.effort != "medium" && o.effort != "high" {
+		return fmt.Errorf("-effort must be none, low, medium or high")
+	}
+	if o.thinkingTokens < 0 {
+		return fmt.Errorf("-thinking-tokens cannot be negative")
+	}
 
 	scenarios, err := loadFiltered(o.scenarios, o.filter)
 	if err != nil {
@@ -172,11 +189,15 @@ func runEvals(args []string) error {
 
 	provider := openaiprov.New(openaiprov.Config{
 		BaseURL: o.baseURL, APIKey: o.token, Model: o.model,
+		ReasoningEffort: o.effort, ThinkingTokenBudget: o.thinkingTokens,
 	})
-	judge := provider
-	if o.judgeModel != "" && o.judgeModel != o.model {
+	var judge llm.Provider = provider
+	if o.skipJudge {
+		judge = nil
+	} else if o.judgeModel != "" && o.judgeModel != o.model {
 		judge = openaiprov.New(openaiprov.Config{
 			BaseURL: o.baseURL, APIKey: o.token, Model: o.judgeModel,
+			ReasoningEffort: o.effort, ThinkingTokenBudget: o.thinkingTokens,
 		})
 	}
 

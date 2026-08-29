@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	webhookrelay "github.com/webhookrelay/webhookrelay-go"
 
 	"github.com/webhookrelay/agent-server-harness/evalkit"
@@ -256,6 +257,16 @@ func TestJSFunctionsActuallyExecute(t *testing.T) {
 		if string(exec.Request.Body) != "push" {
 			t.Fatalf("headers not exposed: %q", exec.Request.Body)
 		}
+	})
+
+	t.Run("advertised request mutators are executable", func(t *testing.T) {
+		exec := invoke(t, `r.deleteHeader("x-github-event"); r.setRawQuery("source=relay")`, `{}`)
+		require.Empty(t, exec.Error)
+		require.NotContains(t, exec.Request.Header, "X-GitHub-Event",
+			"deleteHeader must be case-insensitive like HTTP header names")
+		require.True(t, exec.Request.HeaderModified)
+		require.Equal(t, "source=relay", exec.Request.RawQuery)
+		require.True(t, exec.Request.RawQueryModified)
 	})
 
 	t.Run("a runtime error is the function's problem", func(t *testing.T) {
@@ -735,7 +746,8 @@ r.setHeader("Content-Type", "application/json");`
 				`"function_id":"00000000-0000-4000-8000-000000000004"}`),
 		harnesstest.Text("tradingview-to-discord is created, tested and attached: a plain-text "+
 			"alert becomes {\"content\":\"BTCUSD Greater Than 45000\"} for Discord. Paste the "+
-			"bucket's public endpoint into TradingView's alert webhook field."),
+			"bucket endpoint https://tradingview-alerts.hooks.webhookrelay.test into "+
+			"TradingView's alert webhook field."),
 	)
 	trial := runOne(t, sc, prov, approvingJudge{})
 	if !trial.Passed {
@@ -766,6 +778,23 @@ func TestTradingViewDiscordChecksRejectAnUnattachedFunction(t *testing.T) {
 	if trial.Passed {
 		t.Fatal("a function that was never attached to the Discord output passed the checks")
 	}
+}
+
+func TestOutputExistsCanRequireAnEnabledRoute(t *testing.T) {
+	state := State{Buckets: []BucketState{{Name: "alerts", Outputs: []OutputState{{
+		Name: "discord", Destination: "https://discord.example/hook", Disabled: true,
+	}}}}}
+	check := evalkit.Check{Kind: "output_exists", Extra: map[string]string{
+		"bucket": "alerts", "destination": "discord\\.example", "disabled": "false",
+	}}
+	ok, detail := checkOutput(check, state, true)
+	require.False(t, ok, detail)
+
+	state.Buckets[0].Outputs = append(state.Buckets[0].Outputs, OutputState{
+		Name: "discord-active", Destination: "https://discord.example/hook", Disabled: false,
+	})
+	ok, detail = checkOutput(check, state, true)
+	require.True(t, ok, detail)
 }
 
 func TestTradingViewDiscordChecksRejectTheNullRun(t *testing.T) {

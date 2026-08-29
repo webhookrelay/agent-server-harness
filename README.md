@@ -53,6 +53,7 @@ live traffic touched it.
 ---
 
 **Contents** · [What your customers get](#what-your-customers-get) ·
+[How it works](#how-it-works) ·
 [Try it](#try-it) · [The CLI](#the-cli) ·
 [Embedding it](#embedding-it-in-your-product) ·
 [Permissions](#permissions-are-a-product-decision) ·
@@ -85,6 +86,17 @@ JavaScript fail and repairs it before a customer's traffic ever runs through it.
 **It reads real traffic.** `relay_delivery_log` returns requests that actually
 arrived on the account. The agent works from what a provider genuinely sends,
 not what the docs claim or what it half-remembers.
+
+## How it works
+
+![Agent runtime workflow: every direct and code-mode tool call crosses Kit.Run, guards, and the grant check](docs/diagrams/agent-workflow.svg)
+
+The host authenticates the tenant and constructs the capabilities the session
+may reach. The session alternates between inference and tool execution within
+hard budgets. A normal tool call goes straight to `Kit.Run`; `code_execute`
+lets the model orchestrate several synchronous calls in one JavaScript program,
+but each nested call re-enters the same `Kit.Run` path. Code mode changes the
+calling convention, not the authority.
 
 ## Try it
 
@@ -497,12 +509,46 @@ harness.Budget{
 - The `usage` event reports cumulative tokens, model calls, provider latency,
   streamed TTFT and post-first-token output throughput per turn.
 
-Lower `-effort` to `medium` for a help widget; keep `high` or `xhigh` for
-function authoring, where a wrong answer costs a support ticket.
+Reasoning effort is a model-specific quality and latency control, not a
+universal quality scale. Start from a measured workload: the qwen3.8-flash-next
+eval endpoint was solid at `low` for the routing-and-function scenario, while
+`none` was faster when warm but failed one of three isolated concurrent trials.
+Do not adopt a lower effort from a single successful transcript.
 
 Two things that quietly save money: the system prompt is a stable cache prefix
 (keep anything per-request out of `Brief`), and tools a grant forbids are never
-sent, so an advisor session pays for a smaller tool list.
+sent, so an advisor session pays for a smaller tool list. `Session` fingerprints
+the exact system-prompt-and-tools prefix for `prompt_cache_key`; identical hosts
+and grants therefore share cache routing across conversations instead of
+fragmenting it by conversation ID. The provider still exact-matches content —
+the fingerprint is affinity, not a response cache. Track uncached input tokens
+beside the hit ratio: removing a round trip can lower the percentage while
+still reducing the absolute prompt work, latency and cost.
+
+![Prompt cache workflow: a stable shared prefix branches into conversation-specific histories](docs/diagrams/prompt-cache-workflow.svg)
+
+### Measured optimization result
+
+One manually inspected `tradingview-discord` trial on qwen3.8-flash-next moved
+from the initial loop to the optimized `low`-effort loop as follows. These are
+wall-clock observations from the lab, not service-level guarantees:
+
+| Run | Model calls | Agent time | Provider time | Cache hit | Uncached input |
+|---|---:|---:|---:|---:|---:|
+| Initial transcript | 8 | 82.2s | 78.0s | 80.4% | 13,541 tokens |
+| Optimized, warmed | 5 | 16.0s | 15.3s | 89.6% | 3,428 tokens |
+| Optimized + 256 reasoning tokens, warmed smoke | 4 | 13.1s | 12.4s | 88.8% | 2,886 tokens |
+
+The optimized warmed run cut agent time by about 80% and uncached input by 75%.
+The 256-token cap was faster again, but it is still a one-trial smoke result.
+Validate it across at least three trials and several authoring scenarios before
+making it a default.
+
+Cache locality depends on provider scheduling as well as prompt construction.
+Warmed sequential trials reached 93–95%; three concurrent branching histories
+fell to 67–82%. Use a >90% after-first hit rate as a warmed-workload target, not
+as a promise for cold or concurrent traffic. Always read it with uncached input
+tokens, model calls, TTFT, throughput and task success.
 
 ## Operating it
 
@@ -538,6 +584,16 @@ end-of-turn transaction, avoiding a database write between a model response and
 its tool calls. `sessions.Inferences(ctx, conversationID, 500)` returns recent
 samples; the session header holds aggregate sums for dashboard queries. TTFT is
 absent for non-streaming calls rather than being reported as zero.
+
+![Evaluation and observability workflow: model-in-the-loop grading and runtime telemetry share the same measurement seam](docs/diagrams/eval-observability-workflow.svg)
+
+The eval path calls a real model against an in-memory fake Relay account. It
+grades end state before trace and answer, records efficiency checks, and keeps
+the model judge optional. Runtime hooks expose the same provider measurements
+to Prometheus and `sessionstore`; completed transcripts can then be inspected
+offline by `sessionreview`. Review findings remain evidence-backed candidates
+until a human or host policy promotes them—nothing edits the runtime prompt
+automatically.
 
 **Failure modes and what they look like:**
 
@@ -628,11 +684,17 @@ harness.Tool{
 | `harness` | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event` |
 | `llm` | provider-neutral inference boundary |
 | `llm/anthropicprov` | Anthropic Messages API provider |
+| `llm/openaiprov` | OpenAI-compatible provider, including streamed latency and cache telemetry |
 | `workspace` | the in-memory file store, tools, and oversized-output spill manifests |
 | `memory` | tenant-scoped persistent facts/goals and semantic retrieval |
 | `subagents` | bounded concurrent child sessions behind the `agents:run` grant |
 | `playbooks` | loading runtime guides, progressive disclosure |
+| `observe` | Prometheus collectors and structured logging bridges |
+| `sessionstore` | resumable histories, inference telemetry, tool analytics and transcript reviews |
+| `sessionreview` | deterministic and optional tool-less model transcript review |
+| `evalkit`, `evals` | generic eval engine and Webhook Relay's in-memory eval environment |
 | `tools/relay` | Webhook Relay API tools |
+| `tools/codemode` | opt-in synchronous JavaScript orchestration over `Kit.Run` |
 | `tools/docs` | webhookrelay.com documentation, host-locked |
 | `tools/knowledge` | cached host-declared llms.txt catalogs and authorized child pages |
 | `tools/web` | Exa search, SSRF-guarded fetch |

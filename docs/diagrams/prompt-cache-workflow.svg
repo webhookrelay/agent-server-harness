@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="690" viewBox="0 0 1200 690" role="img" aria-labelledby="title desc">
+  <title id="title">Prompt cache workflow and measured optimization findings</title>
+  <desc id="desc">The exact shared system prompt and allowed tool schemas form a stable prefix and content-derived cache affinity key. Conversation history branches after that prefix. Warm sequential runs reuse most prefix tokens, while concurrent branches can face provider KV cache pressure. Cache hit ratio and uncached input tokens are measured together.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#536176"/>
+    </marker>
+    <style>
+      :root { color-scheme: light dark; }
+      .canvas { fill: #fbfcfe; }
+      .card { fill: #ffffff; stroke: #aeb8c7; stroke-width: 1.25; }
+      .prefix { fill: #e8f1ff; stroke: #4d7fd1; stroke-width: 1.5; }
+      .warm { fill: #e7faf3; stroke: #248064; stroke-width: 1.5; }
+      .pressure { fill: #fff5df; stroke: #be7928; stroke-width: 1.5; }
+      .metric { fill: #f3ecff; stroke: #7653ad; stroke-width: 1.25; }
+      .label { fill: #172033; font: 600 17px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .small { fill: #536176; font: 13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .tiny { fill: #68758a; font: 12px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .lane { fill: #39465a; font: 600 13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .08em; }
+      .flow { fill: none; stroke: #536176; stroke-width: 2; marker-end: url(#arrow); }
+      .branch { fill: none; stroke: #7d899b; stroke-width: 1.75; marker-end: url(#arrow); }
+      .bar-bg { fill: #dfe5ee; }
+      .bar-good { fill: #248064; }
+      .bar-warn { fill: #be7928; }
+      @media (prefers-color-scheme: dark) {
+        .canvas { fill: #10151f; }
+        .card { fill: #1a2230; stroke: #536176; }
+        .prefix { fill: #162742; stroke: #78a8f2; }
+        .warm { fill: #133128; stroke: #52ba96; }
+        .pressure { fill: #382917; stroke: #e3a252; }
+        .metric { fill: #2c2340; stroke: #a68add; }
+        .label { fill: #f0f4fb; }
+        .small, .tiny { fill: #b4bfd0; }
+        .lane { fill: #cbd5e4; }
+        .flow, .branch { stroke: #9eabbd; }
+        .bar-bg { fill: #303b4b; }
+        .bar-good { fill: #52ba96; }
+        .bar-warn { fill: #e3a252; }
+      }
+    </style>
+  </defs>
+
+  <rect class="canvas" width="1200" height="690" rx="20"/>
+  <text class="lane" x="48" y="48">STABLE COMMON PREFIX</text>
+  <rect class="prefix" x="48" y="72" width="312" height="174" rx="16"/>
+  <text class="label" x="204" y="108" text-anchor="middle">System prompt + tools</text>
+  <text class="small" x="204" y="137" text-anchor="middle">exact content allowed by the grant</text>
+  <rect class="card" x="78" y="162" width="252" height="54" rx="10"/>
+  <text class="small" x="204" y="185" text-anchor="middle">SHA-256 affinity fingerprint</text>
+  <text class="tiny" x="204" y="203" text-anchor="middle">shared across matching hosts and grants</text>
+
+  <rect class="card" x="430" y="72" width="282" height="174" rx="16"/>
+  <text class="label" x="571" y="108" text-anchor="middle">Per-request suffix</text>
+  <text class="small" x="571" y="137" text-anchor="middle">user message · prior tool results</text>
+  <text class="small" x="571" y="163" text-anchor="middle">conversation-specific context</text>
+  <text class="tiny" x="571" y="199" text-anchor="middle">changes do not rewrite the common prefix</text>
+  <path class="flow" d="M360 159 H421"/>
+
+  <rect class="card" x="782" y="72" width="370" height="174" rx="16"/>
+  <text class="label" x="967" y="108" text-anchor="middle">Provider prefix cache</text>
+  <text class="small" x="967" y="137" text-anchor="middle">exact-match reuse, routed by affinity key</text>
+  <text class="small" x="967" y="163" text-anchor="middle">not a response cache</text>
+  <text class="tiny" x="967" y="199" text-anchor="middle">capacity and scheduling still affect reuse</text>
+  <path class="flow" d="M712 159 H773"/>
+
+  <text class="lane" x="48" y="304">THE SAME TRUNK, DIFFERENT EXECUTION SHAPES</text>
+  <rect class="warm" x="48" y="330" width="512" height="184" rx="16"/>
+  <text class="label" x="74" y="368">Warmed sequential runs</text>
+  <text class="small" x="74" y="395">The next trial arrives while the shared prefix is resident.</text>
+  <text class="tiny" x="74" y="424">Measured cache hit</text>
+  <text class="small" x="514" y="424" text-anchor="end">93–95%</text>
+  <rect class="bar-bg" x="74" y="432" width="440" height="22" rx="11"/>
+  <rect class="bar-good" x="74" y="432" width="414" height="22" rx="11"/>
+  <text class="tiny" x="74" y="483">Best for repeated code-mode and function-authoring work.</text>
+
+  <rect class="pressure" x="592" y="330" width="560" height="184" rx="16"/>
+  <text class="label" x="618" y="368">Concurrent branching runs</text>
+  <text class="small" x="618" y="395">Independent histories compete for provider KV-cache residency.</text>
+  <text class="tiny" x="618" y="424">Measured cache hit</text>
+  <text class="small" x="1106" y="424" text-anchor="end">67–82%</text>
+  <rect class="bar-bg" x="618" y="432" width="488" height="22" rx="11"/>
+  <rect class="bar-warn" x="618" y="432" width="363" height="22" rx="11"/>
+  <text class="tiny" x="618" y="483">A lower ratio here does not imply the harness prefix changed.</text>
+
+  <path class="branch" d="M967 246 C967 286 304 278 304 321"/>
+  <path class="branch" d="M967 246 C967 286 872 278 872 321"/>
+
+  <text class="lane" x="48" y="566">DECIDE WITH BOTH METRICS</text>
+  <rect class="metric" x="48" y="590" width="352" height="72" rx="14"/>
+  <text class="label" x="224" y="621" text-anchor="middle">Cache hit ratio</text>
+  <text class="small" x="224" y="644" text-anchor="middle">Is the stable prefix being reused?</text>
+  <rect class="metric" x="424" y="590" width="352" height="72" rx="14"/>
+  <text class="label" x="600" y="621" text-anchor="middle">Uncached input tokens</text>
+  <text class="small" x="600" y="644" text-anchor="middle">How much prompt work did we actually pay for?</text>
+  <rect class="metric" x="800" y="590" width="352" height="72" rx="14"/>
+  <text class="label" x="976" y="621" text-anchor="middle">Calls · TTFT · throughput</text>
+  <text class="small" x="976" y="644" text-anchor="middle">Did the user-visible path get faster?</text>
+</svg>

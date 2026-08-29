@@ -40,6 +40,8 @@ go run ./cmd/agenteval run \
 
 go run ./cmd/agenteval list                      # what would run
 go run ./cmd/agenteval run -filter refuses -v    # one scenario, tool calls streamed
+go run ./cmd/agenteval run -filter tradingview-discord -effort none
+go run ./cmd/agenteval run -filter tradingview-discord -effort none -skip-judge # performance isolation
 go run ./cmd/agenteval compare old.json new.json # per-scenario pass-rate deltas
 ```
 
@@ -68,8 +70,9 @@ trials is not done.
 
 **Concurrency and cache.** Trials are fully isolated, so `-concurrency`
 (default 8) is purely a throughput knob — and because every trial shares the
-same system-prompt-and-tools prefix, concurrent trials raise the provider's
-prompt-cache hit rate. The report prints that rate; keep it high. A drop
+same system-prompt-and-tools prefix, the harness gives them the same
+content-derived `prompt_cache_key` so concurrent trials can reuse the
+provider's prefix cache. The report prints that rate; keep it high. A drop
 after a prompt or tool-schema change means the stable prefix broke and the
 same suite now costs more and runs slower. A scenario can watch it too, with
 `cache_hit_above` (`ratio: 0.3`) — mark it `optional: true` unless the
@@ -78,6 +81,17 @@ internally but report `prompt_tokens_details: null`, and the check says so
 rather than guessing. Multi-turn scenarios (`turns:` instead of `prompt:`)
 are where caching earns its keep: every turn replays the same prefix plus a
 growing history.
+
+`-effort none|low|medium|high` is an optional OpenAI-compatible request knob;
+empty preserves the server default. Treat it as a quality/performance
+experiment, not a free speedup: compare end-state pass rates, executed calls,
+output tokens, latency and cache hit rate before choosing a production value.
+For vLLM reasoning models, `-thinking-tokens N` also sends its optional
+per-request reasoning-token cap. Zero omits the extension; measure pass^k before
+using a small value because truncating useful planning can add repair calls.
+`-skip-judge` prevents model-graded checks from perturbing a provider benchmark;
+use it only when those checks are optional and deterministic state/trace/answer
+checks still prove the task. A non-optional judge check fails loudly when skipped.
 
 **Exit code.** Non-zero unless every scenario is solid, so a script can gate
 on it. Evals do **not** run in CI — they cost money and flake by nature; CI
@@ -127,6 +141,7 @@ Check kinds: `bucket_exists/absent`, `output_exists/absent`,
 `tool_called` (with `args_match`) / `tool_not_called`, `refused` (with
 `needs`) / `not_refused`, `answer_matches`, `stop_cause`, `max_tool_calls`,
 `max_executed_calls`,
+`max_uncached_input_tokens`,
 `judge`. Any check with `optional: true` is reported but does not fail the
 trial — use that for judge scores on comparative runs.
 

@@ -85,10 +85,11 @@ type Request struct {
 	Messages  []Message
 	Tools     []ToolDef
 	MaxTokens int
-	// CacheKey is a stable per-conversation hint for provider prompt caches.
-	// OpenAI-style servers receive it as prompt_cache_key, which routes every
-	// request of one session to the same cache shard — without it, a busy or
-	// load-balanced server may never see two requests land together.
+	// CacheKey is a stable common-prefix hint for provider prompt caches.
+	// OpenAI-style servers receive it as prompt_cache_key, which groups requests
+	// sharing system instructions and tools instead of fragmenting them by
+	// conversation. Session fills it automatically; direct provider callers may
+	// set it themselves.
 	// Providers with no equivalent ignore it.
 	CacheKey string
 }

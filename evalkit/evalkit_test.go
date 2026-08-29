@@ -125,6 +125,7 @@ func TestValidationRejectsTheSilentFailures(t *testing.T) {
 			Check{Kind: "answer_matches", Pattern: "ok", Extra: map[string]string{"patern": "x"}})},
 		{"cache floor out of range", scenario("x", Check{Kind: "cache_hit_above", Ratio: 1.5})},
 		{"executed-call limit missing", scenario("x", Check{Kind: "max_executed_calls"})},
+		{"uncached-token limit missing", scenario("x", Check{Kind: "max_uncached_input_tokens"})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, tc.s.Validate(envKinds),
@@ -172,6 +173,9 @@ func TestEnvironmentChecksReadInlineParams(t *testing.T) {
 	require.LessOrEqual(t, report.Scenarios[0].Trials[0].AgentDurationMs,
 		report.Scenarios[0].Trials[0].DurationMs,
 		"user-visible duration exceeded the full eval including grading")
+	require.InDelta(t, 0.8, report.AfterFirstCacheHitRate, 0.001,
+		"steady-state cache accounting did not exclude only the first provider call")
+	require.Contains(t, report.spend(), "80.0% after first call")
 }
 
 func TestProviderBinderRunsBeforeToolsAreCollected(t *testing.T) {
@@ -328,4 +332,15 @@ func TestCacheHitRateHandlesBothConventions(t *testing.T) {
 	require.InDelta(t, 0.9, cacheHitRate(20, 180), 0.001)
 	require.Zero(t, cacheHitRate(100, 0))
 	require.Zero(t, cacheHitRate(0, 0))
+	require.Equal(t, 20, uncachedInputTokens(100, 80))
+	require.Equal(t, 20, uncachedInputTokens(20, 180))
+	require.Equal(t, 100, uncachedInputTokens(100, 0))
+}
+
+func TestUncachedInputBudgetUsesProviderNeutralAccounting(t *testing.T) {
+	facts := &trialFacts{inputTokens: 100, cacheRead: 80}
+	result := evaluate(t.Context(), Check{Kind: "max_uncached_input_tokens", Max: 20}, facts, nil, nil)
+	require.True(t, result.Passed, result.Detail)
+	result = evaluate(t.Context(), Check{Kind: "max_uncached_input_tokens", Max: 19}, facts, nil, nil)
+	require.False(t, result.Passed, result.Detail)
 }

@@ -33,9 +33,11 @@ on.
 - **Not a CLI product.** The deliverable is a library; `cmd/relayagent` is the
   reference host and a way to drive it.
 - **Not multi-machine.** One goroutine per session, in the backend process.
-- **No in-process code execution.** The agent writes JavaScript, and that
-  JavaScript runs in Webhook Relay's own goja sandbox via the Functions API.
-  The product already owns that isolation boundary; the harness never does.
+- **No arbitrary in-process code execution.** Transformation JavaScript runs in
+  Webhook Relay's own goja sandbox via the Functions API. The opt-in code-mode
+  carve-out is a synchronous goja interpreter with only the assembled kit
+  bound into it: no shell, filesystem, network primitive or ambient host API,
+  and every nested call still passes through `Kit.Run`.
 
 ## 3. Security: capability injection, not sandboxing
 
@@ -71,6 +73,8 @@ tool invocation.
 
 ## 4. Architecture
 
+![Agent runtime workflow: every direct and code-mode tool call crosses Kit.Run, guards, and the grant check](docs/diagrams/agent-workflow.svg)
+
 ```
    your Go backend (handler, worker, whatever)
         │  harness.NewSession(ctx, setup, budget)
@@ -96,11 +100,17 @@ tool invocation.
 | `harness` (root) | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event` |
 | `llm` | provider-neutral inference boundary |
 | `llm/anthropicprov` | Anthropic Messages API implementation |
+| `llm/openaiprov` | OpenAI-compatible implementation and provider telemetry |
 | `workspace` | the in-memory file store, tools, and oversized-output spilling |
 | `memory` | tenant-scoped persistent facts/goals and semantic retrieval |
 | `subagents` | bounded concurrent research sessions with inherited denials |
 | `playbooks` | loading runtime guides, progressive disclosure |
+| `observe` | Prometheus provider/tool/turn metrics and logging bridges |
+| `sessionstore` | durable histories, inference telemetry, tool analytics and reviews |
+| `sessionreview` | offline transcript findings and heuristic candidates |
+| `evalkit` | product-neutral scenario execution, grading and reports |
 | `tools/relay` | Webhook Relay API tools |
+| `tools/codemode` | opt-in synchronous orchestration over the same `Kit.Run` path |
 | `tools/docs` | webhookrelay.com documentation |
 | `tools/knowledge` | cached host-authorized llms.txt catalogs and child pages |
 | `tools/web` | Exa search, guarded fetch |
@@ -266,7 +276,76 @@ The prompt is derived from the same grant the session runs under, so an agent
 cannot describe powers the kit will refuse. A host that assembles a grant by
 hand gets an accurate description of it for free.
 
-## 11. Phases
+## 11. Measured performance and quality findings
+
+![Prompt cache workflow: a stable shared prefix branches into conversation-specific histories](docs/diagrams/prompt-cache-workflow.svg)
+
+The 2026-08-28/29 manual optimization pass used the
+`tradingview-discord` scenario on the qwen3.8-flash-next lab endpoint. It began
+with transcript inspection rather than speculative prompt rules. The observed
+waste was repeated discovery, verbose code-mode return values, unnecessary
+function test matrices, and cache fragmentation from conversation-derived
+affinity keys.
+
+Changes made from that evidence:
+
+- derive `prompt_cache_key` from the exact common system-prompt-and-tools
+  prefix, so matching hosts and grants share affinity across conversations;
+- record aggregate and after-first cache hit rates plus uncached input tokens;
+- record model-issued calls separately from all calls executed inside code
+  mode;
+- keep code-mode results compact and make its calling rules explicit—schemas
+  match top-level tools, calls are synchronous, and repeated docs or syntax
+  probes are unnecessary;
+- add optional provider reasoning effort and thinking-token controls; and
+- add deterministic efficiency observations to the eval scenario while keeping
+  semantic end-state checks authoritative.
+
+Measured results:
+
+| Run | Trials | Solid | Model calls | Agent/provider time | Cache | Uncached input |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial transcript | 1 | yes | 8 | 82.2s / 78.0s | 80.4% | 13,541 |
+| Optimized `low`, warmed | 1 | yes | 5 | 16.0s / 15.3s | 89.6% | 3,428 |
+| Optimized `low` + 256-token cap, warmed smoke | 1 | yes | 4 | 13.1s / 12.4s | 88.8% | 2,886 |
+| Optimized `low`, concurrent validation | 3 | 3/3 | 14 | 25s wall / 47.0s provider sum | 59% aggregate, 72% after first | 38,920 |
+| Optimized `none`, isolated concurrent validation | 3 | 2/3 | 14 | 17.5s wall / 36.6s provider sum | 82% | 17,802 |
+
+The useful conclusions are narrower than “maximize the percentage”:
+
+1. The optimized warmed `low` run cut wall time by about 80% and uncached input
+   by 75% while retaining the required end state.
+2. A >90% after-first cache hit rate is achievable for warmed sequential work;
+   it is not a realistic invariant for cold starts or concurrent branching
+   histories. The observed 67–82% concurrent range points to provider KV-cache
+   capacity or scheduling pressure, not an unstable harness prefix.
+3. Absolute uncached tokens are the companion metric. The 256-token cap lowered
+   calls, time and uncached input even though the hit ratio moved from 89.6% to
+   88.8%.
+4. `none` is not a safe default: warm runs were fast, but one of three isolated
+   concurrent trials missed required semantics. `low` is the current best
+   measured operating point for this model and scenario.
+5. Judge-free runs are appropriate for isolated latency measurement only.
+   Deterministic state, trace and answer checks still run; broader quality
+   claims require the full grading path.
+
+![Evaluation and observability workflow: model-in-the-loop grading and runtime telemetry share the same measurement seam](docs/diagrams/eval-observability-workflow.svg)
+
+Next experiments, in order:
+
+- validate the 256-token reasoning cap with at least three trials each across
+  function authoring, bulk environment setup and routing scenarios;
+- run cold, warmed sequential and warmed concurrent profiles separately so
+  cache locality is not averaged into one misleading number;
+- correlate provider KV-cache capacity and queue scheduling with after-first
+  cache misses before changing the stable prompt prefix again;
+- set regression thresholds on solid pass rate, uncached input, model calls and
+  p50/p95 TTFT—not cache ratio alone; and
+- promote a transcript-review heuristic only after the same evidence-backed
+  failure recurs across sessions. Keep candidate generation offline and never
+  let it mutate the runtime prompt automatically.
+
+## 12. Phases
 
 **Phase 1 — substrate (done)**
 - [x] Scopes, grants, presets
@@ -296,8 +375,9 @@ hand gets an accurate description of it for free.
 
 **Phase 2.5 — loop quality (from the opencode architecture review)**
 - [x] Doom-loop interruption (`Budget.MaxRepeats`)
-- [x] Prompt-cache routing (`Request.CacheKey` → `prompt_cache_key`; moving
-      Anthropic breakpoint on the latest user message)
+- [x] Prompt-cache routing (`Request.CacheKey` → `prompt_cache_key`; sessions
+      fingerprint the common system-and-tools prefix instead of fragmenting it
+      by conversation; moving Anthropic breakpoint on the latest user message)
 - [x] Approval denial with feedback (`AskFirst`, `Refusal`)
 - [x] Tool-less wrap-up on the final budgeted step
 - [x] Retry events + `Retry-After`; typed context overflow, never retried
@@ -311,6 +391,17 @@ hand gets an accurate description of it for free.
 - [x] Provider-performance telemetry: per-attempt latency and failures, true
       streamed TTFT for text/reasoning/tool calls, output tokens/sec,
       Prometheus collectors, eval reports and batched sessionstore persistence
+- [x] Cache/loop optimization from live transcript evidence: content-derived
+      system-and-tools affinity keys, aggregate plus after-first and uncached
+      input reporting, optional reasoning effort/budget controls, bounded
+      code-mode results, and eval observations for model-issued/executed calls.
+      On qwen3.8-flash-next, warmed sequential trials reached 93–95% cache;
+      three concurrent branching histories fell to 67–82%, identifying provider
+      KV-cache pressure rather than an unstable harness prefix. A 256-token
+      reasoning cap reduced one warmed run from 5 calls/15.3s/3,428 uncached
+      tokens to 4 calls/12.4s/2,886 uncached tokens even though its ratio rounded
+      down from 90% to 89%—the reason uncached tokens are the companion metric.
+      See §11 for the measurements, caveats and next experiments.
 
 **Phase 3 — depth**
 - [x] Code mode (`tools/codemode`): one goja program, many kit calls — every

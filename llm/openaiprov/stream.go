@@ -58,13 +58,15 @@ func (p *Provider) InferStream(ctx context.Context, req llm.Request, onDelta fun
 	}
 
 	wreq := wireRequest{
-		Model:          p.model,
-		Messages:       toWireMessages(req.System, req.Messages),
-		Tools:          toWireTools(req.Tools),
-		MaxTokens:      maxTokens,
-		PromptCacheKey: req.CacheKey,
-		Stream:         true,
-		StreamOptions:  &wireStreamOptions{IncludeUsage: true},
+		Model:               p.model,
+		Messages:            toWireMessages(req.System, req.Messages),
+		Tools:               toWireTools(req.Tools),
+		MaxTokens:           maxTokens,
+		ReasoningEffort:     p.effort,
+		ThinkingTokenBudget: p.thinkingTokenBudget,
+		PromptCacheKey:      req.CacheKey,
+		Stream:              true,
+		StreamOptions:       &wireStreamOptions{IncludeUsage: true},
 	}
 	body, err := json.Marshal(wreq)
 	if err != nil {

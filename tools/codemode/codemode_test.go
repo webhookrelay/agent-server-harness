@@ -111,6 +111,21 @@ func TestProgramCanTraverseStructuredResultWithGuidance(t *testing.T) {
 		"code mode discarded the structured ID and forced a later lookup")
 }
 
+func TestCodeModeGuidanceReusesKnownSchemasAndKeepsResultsSmall(t *testing.T) {
+	require.Contains(t, codemode.PromptGuide, "identical to the top-level")
+	require.Contains(t, codemode.PromptGuide, "do not look up the same signature twice")
+	require.Contains(t, codemode.PromptGuide, "required realistic test")
+	require.Contains(t, codemode.PromptGuide, "never spend a call on a throwaway syntax probe")
+	require.Contains(t, codemode.PromptGuide, "not callable as tools.code_docs")
+
+	code := codemode.New(codemode.Options{})
+	tools := code.Tools()
+	require.Len(t, tools, 2)
+	require.Contains(t, tools[0].Purpose, "avoid optional test matrices")
+	require.Contains(t, tools[1].Purpose, "do not call this preemptively")
+	require.Contains(t, string(tools[0].Params.JSONSchema()), "Never use await")
+}
+
 // Invariant 4, inside programs: what the grant does not permit is not bound.
 func TestUnpermittedToolsAreNotBound(t *testing.T) {
 	kit, created := rig(t, codemode.Options{})

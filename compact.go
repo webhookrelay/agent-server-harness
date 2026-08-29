@@ -140,7 +140,6 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 			Text: "Transcript to summarize:\n\n" + renderTranscript(s.history[:tailStart]),
 		}},
 		MaxTokens: 4096,
-		CacheKey:  s.setup.SessionID,
 	}, totals)
 	if err != nil {
 		return fmt.Errorf("harness: summarizing for compaction: %w", err)

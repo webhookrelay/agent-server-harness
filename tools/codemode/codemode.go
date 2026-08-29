@@ -50,8 +50,22 @@ const PromptGuide = `## Code mode
 When one request needs several tool calls — creating and wiring multiple
 resources, applying the same change across many, or read-modify-write chains —
 write one JavaScript program and run it with code_execute instead of issuing
-the calls one at a time. Look up exact tool signatures with code_docs first.
-For a single action, call the tool directly; a program is overhead there.`
+the calls one at a time. The tools.* arguments are identical to the top-level
+tool schemas already shown to you; use those schemas directly. Call code_docs
+only when an exact callable signature is unavailable or after a schema error,
+and do not look up the same signature twice. For a single action, call the tool
+directly; a program is overhead there.
+
+code_docs is a top-level lookup tool and is not callable as tools.code_docs
+inside a program. Look up a missing signature before code_execute, then use it.
+
+Programs are synchronous: assign the direct result of tools.some_tool({...});
+never use await or async, and never spend a call on a throwaway syntax probe.
+
+Keep the program and its result small: perform the required realistic test
+once, add more cases only to diagnose a failure or when the user asks, and
+return only the IDs, endpoint URLs and test outcome needed for the final reply.
+Do not log or return every intermediate read and successful test response.`
 
 // Options bound a program's execution.
 type Options struct {
@@ -138,12 +152,16 @@ func (g *Group) executeTool() harness.Tool {
 			"chains; for a single action call the tool directly instead. Rules: call tools " +
 			"as tools.tool_name({...}) and use the returned value directly — the runtime is " +
 			"synchronous, never write await, async or Promises. A failed call throws; use " +
-			"try/catch to handle it and continue. console.log() progress you would want to " +
-			"see, and return the final value. Check exact names and parameters with " +
-			"code_docs when unsure.",
+			"try/catch to handle it and continue. Keep context small: do the required " +
+			"realistic test once, avoid optional test matrices, log only actionable " +
+			"failures, and return only IDs, endpoint URLs and final test outcomes. The " +
+			"tools.* arguments match the top-level tool schemas; call code_docs only " +
+			"when a signature is unavailable or a schema error proves it is needed.",
 		Params: harness.Object(
 			harness.Text("code", "The program body. It runs inside a function, so use "+
-				"return for the result.").Required(),
+				"return for the result. Synchronous example: const x = "+
+				"tools.some_tool({...}); return {id: x.id}; Never use await and never "+
+				"send a throwaway probe program.").Required(),
 		),
 		Needs: harness.Need(Domain, harness.Run),
 		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
@@ -176,10 +194,11 @@ func (g *Group) executeTool() harness.Tool {
 func (g *Group) docsTool() harness.Tool {
 	return harness.Tool{
 		Name: "code_docs",
-		Purpose: "Look up the tools callable inside code_execute programs. With no " +
-			"arguments it lists every callable name with a one-line summary; pass query " +
-			"to filter, or tool for one tool's full parameters. Check here before writing " +
-			"a program you are not sure about.",
+		Purpose: "Look up a missing tool signature for a code_execute program. The " +
+			"tools.* arguments match the top-level tool schemas already shown, so do not " +
+			"call this preemptively or repeat a lookup. Pass tool for one exact signature; " +
+			"use query to discover a name only when needed. With no arguments it lists " +
+			"every callable name, which is usually more context than necessary.",
 		Params: harness.Object(
 			harness.Text("query", "Optional substring to filter tools by name or purpose."),
 			harness.Text("tool", "Optional exact tool name for its full signature."),

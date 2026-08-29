@@ -48,6 +48,8 @@ const toolCallBody = `{
 func TestToolCallsAndResultsRoundTrip(t *testing.T) {
 	var captured map[string]any
 	p := serve(t, 200, toolCallBody, &captured)
+	p.effort = "low"
+	p.thinkingTokenBudget = 256
 
 	resp, err := p.Infer(context.Background(), llm.Request{
 		System:   "be brief",
@@ -83,10 +85,16 @@ func TestToolCallsAndResultsRoundTrip(t *testing.T) {
 	if captured["_auth"] != "Bearer sk-test" {
 		t.Fatalf("token not sent as a bearer: %v", captured["_auth"])
 	}
-	// The cache key must reach the wire: it is what routes a session's
-	// requests to the same cache shard on a load-balanced server.
+	// The cache key must reach the wire: it groups requests with a reusable
+	// common prefix on a load-balanced server.
 	if captured["prompt_cache_key"] != "ses-42" {
 		t.Fatalf("prompt_cache_key not sent: %v", captured["prompt_cache_key"])
+	}
+	if captured["reasoning_effort"] != "low" {
+		t.Fatalf("reasoning_effort not sent: %v", captured["reasoning_effort"])
+	}
+	if captured["thinking_token_budget"] != float64(256) {
+		t.Fatalf("thinking_token_budget not sent: %v", captured["thinking_token_budget"])
 	}
 	msgs := captured["messages"].([]any)
 	roles := make([]string, 0, len(msgs))

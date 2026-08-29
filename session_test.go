@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/webhookrelay/agent-server-harness/llm"
 )
 
@@ -441,6 +443,27 @@ func TestSeededHistoryReachesTheProvider(t *testing.T) {
 	if req.Messages[0].Text != "earlier question" || req.Messages[1].Text != "earlier answer" {
 		t.Fatalf("seeded history was reordered or lost: %+v", req.Messages)
 	}
+}
+
+func TestPromptCacheKeyGroupsIdenticalStablePrefixesAcrossSessions(t *testing.T) {
+	request := func(sessionID, prompt string) llm.Request {
+		provider := &fakeProvider{turns: []*llm.Response{textTurn("done")}}
+		runTurn(t, Setup{
+			Provider: provider, Kit: mustKit(t, reader), Grant: Advisor,
+			SessionID: sessionID, Prompt: prompt,
+		}, DefaultBudget(), "tenant-specific request")
+		require.Len(t, provider.seen, 1)
+		return provider.seen[0]
+	}
+
+	first := request("conversation-a", "stable prompt")
+	second := request("conversation-b", "stable prompt")
+	changed := request("conversation-c", "changed prompt")
+	require.NotEmpty(t, first.CacheKey)
+	require.Equal(t, first.CacheKey, second.CacheKey,
+		"conversation IDs fragmented an otherwise reusable prompt prefix")
+	require.NotEqual(t, first.CacheKey, changed.CacheKey,
+		"different prompt prefixes were routed to the same cache group")
 }
 
 // OnTurn is the persistence seam: it must see the complete history including

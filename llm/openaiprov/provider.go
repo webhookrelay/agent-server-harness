@@ -39,17 +39,25 @@ type Config struct {
 	// Timeout bounds one inference call. Zero means 120s: local models can be
 	// slow, and the session's TurnTimeout is the real ceiling.
 	Timeout time.Duration
+	// ReasoningEffort is forwarded when set. Compatible servers commonly accept
+	// none, low, medium or high; empty preserves the server's model default.
+	ReasoningEffort string
+	// ThinkingTokenBudget is a vLLM-compatible cap on reasoning tokens. Zero
+	// omits it so servers without the extension keep working.
+	ThinkingTokenBudget int
 	// HTTPClient overrides the client, for tests. Timeout is ignored when set.
 	HTTPClient *http.Client
 }
 
 // Provider is a concurrency-safe llm.Provider.
 type Provider struct {
-	client    *http.Client
-	baseURL   string
-	apiKey    string
-	model     string
-	maxTokens int
+	client              *http.Client
+	baseURL             string
+	apiKey              string
+	model               string
+	maxTokens           int
+	effort              string
+	thinkingTokenBudget int
 }
 
 // New builds a provider.
@@ -67,11 +75,13 @@ func New(cfg Config) *Provider {
 		maxTokens = DefaultMaxTokens
 	}
 	return &Provider{
-		client:    client,
-		baseURL:   strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:    cfg.APIKey,
-		model:     cfg.Model,
-		maxTokens: maxTokens,
+		client:              client,
+		baseURL:             strings.TrimRight(cfg.BaseURL, "/"),
+		apiKey:              cfg.APIKey,
+		model:               cfg.Model,
+		maxTokens:           maxTokens,
+		effort:              cfg.ReasoningEffort,
+		thinkingTokenBudget: cfg.ThinkingTokenBudget,
 	}
 }
 
@@ -113,6 +123,9 @@ type wireRequest struct {
 	Messages  []wireMessage `json:"messages"`
 	Tools     []wireTool    `json:"tools,omitempty"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
+	// Optional because not every OpenAI-compatible server implements reasoning.
+	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
+	ThinkingTokenBudget int    `json:"thinking_token_budget,omitempty"`
 	// PromptCacheKey routes requests sharing a prefix to the same cache shard
 	// (OpenAI; harmless where unsupported).
 	PromptCacheKey string             `json:"prompt_cache_key,omitempty"`
@@ -153,11 +166,13 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 	}
 
 	wreq := wireRequest{
-		Model:          p.model,
-		Messages:       toWireMessages(req.System, req.Messages),
-		Tools:          toWireTools(req.Tools),
-		MaxTokens:      maxTokens,
-		PromptCacheKey: req.CacheKey,
+		Model:               p.model,
+		Messages:            toWireMessages(req.System, req.Messages),
+		Tools:               toWireTools(req.Tools),
+		MaxTokens:           maxTokens,
+		ReasoningEffort:     p.effort,
+		ThinkingTokenBudget: p.thinkingTokenBudget,
+		PromptCacheKey:      req.CacheKey,
 	}
 
 	body, err := json.Marshal(wreq)

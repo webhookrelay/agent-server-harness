@@ -33,7 +33,8 @@ func list(w *Workspace) harness.Tool {
 		Purpose: "List the files in your workspace: payload samples the user gave you, " +
 			"drafts you saved, and anything you parked for later. Check here before " +
 			"asking the user for a payload example or re-fetching a page — you may " +
-			"already have it.",
+			"already have it. Do not call this automatically at the start of a task " +
+			"when the current request already contains everything needed.",
 		Params: harness.NoParams(),
 		Needs:  harness.Need(harness.DomainNotes, harness.See),
 		Invoke: func(context.Context, json.RawMessage) (harness.Output, error) {

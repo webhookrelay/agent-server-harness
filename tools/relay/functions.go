@@ -207,7 +207,9 @@ func invokeFunction(api *webhookrelay.API) harness.Tool {
 			"request, and any runtime error. This is how you check a transformation " +
 			"before it ever touches live traffic. Feed it a request_body that matches " +
 			"the real provider payload — take one from relay_delivery_log or from a " +
-			"sample the user gave you rather than inventing one.",
+			"sample the user gave you rather than inventing one. Run exactly one realistic " +
+			"example when one is requested; add edge cases only if that run fails, exposes " +
+			"a problem, or the user explicitly asks for them.",
 		Params: harness.Object(
 			harness.Text("id", "The function ID or name.").Required(),
 			harness.Text("request_body", "The request body to feed it, usually JSON.").Required(),

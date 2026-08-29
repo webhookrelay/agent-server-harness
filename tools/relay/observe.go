@@ -67,7 +67,8 @@ func deliveryLog(api *webhookrelay.API) harness.Tool {
 			"isn't arriving', filter by status failed and read the responses. To learn a " +
 			"provider's real payload shape before writing a transformation, read a " +
 			"received request — that beats guessing or searching the web, because it is " +
-			"what this account actually receives.",
+			"what this account actually receives. Do not read the log immediately after " +
+			"creating a route unless a real event was sent; an empty log proves nothing.",
 		Params: harness.Object(
 			harness.Text("bucket_id", "The bucket ID, from relay_buckets.").Required(),
 			harness.Choice("status", "Optional status filter.",

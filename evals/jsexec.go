@@ -3,6 +3,7 @@ package evals
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dop251/goja"
@@ -24,8 +25,9 @@ const jsTimeout = 2 * time.Second
 //
 // The exposed surface mirrors the documented function API — r.body /
 // r.headers / r.method / r.path to read, r.setBody / r.setHeader /
-// r.setMethod / r.setPath to rewrite, r.setResponseBody / r.setResponseStatus /
-// r.setResponseHeader to answer, r.stopForwarding() to drop, cfg.get for secrets — close enough
+// r.deleteHeader / r.setMethod / r.setPath / r.setRawQuery to rewrite,
+// r.setResponseBody / r.setResponseStatus / r.setResponseHeader to answer,
+// r.stopForwarding() to drop, cfg.get for secrets — close enough
 // for grading the write-test-fix workflow, without claiming byte-for-byte
 // parity with the production runtime.
 func executeJS(source string, req webhookrelay.InvokeFunctionRequest) (out *webhookrelay.ExecuteResponse) {
@@ -87,6 +89,7 @@ type jsState struct {
 	bodyModified    bool
 	methodModified  bool
 	pathModified    bool
+	queryModified   bool
 	headersModified bool
 
 	responseBody    string
@@ -107,6 +110,7 @@ func bindRuntime(vm *goja.Runtime, s *jsState) error {
 		r.Set("body", s.body),
 		r.Set("method", s.method),
 		r.Set("path", s.path),
+		r.Set("rawQuery", s.query),
 		r.Set("query", s.query),
 		r.Set("headers", headers),
 		r.Set("setBody", func(v goja.Value) {
@@ -117,6 +121,14 @@ func bindRuntime(vm *goja.Runtime, s *jsState) error {
 			s.headers[name] = value
 			s.headersModified = true
 		}),
+		r.Set("deleteHeader", func(name string) {
+			for existing := range s.headers {
+				if strings.EqualFold(existing, name) {
+					delete(s.headers, existing)
+				}
+			}
+			s.headersModified = true
+		}),
 		r.Set("setMethod", func(m string) {
 			s.method = m
 			s.methodModified = true
@@ -124,6 +136,10 @@ func bindRuntime(vm *goja.Runtime, s *jsState) error {
 		r.Set("setPath", func(p string) {
 			s.path = p
 			s.pathModified = true
+		}),
+		r.Set("setRawQuery", func(q string) {
+			s.query = q
+			s.queryModified = true
 		}),
 		r.Set("setResponseBody", func(v goja.Value) {
 			s.responseBody = v.String()
@@ -165,18 +181,20 @@ func (s *jsState) result(out *webhookrelay.ExecuteResponse) *webhookrelay.Execut
 	for name, value := range s.headers {
 		headers[name] = webhookrelay.Header{Values: []string{value}}
 	}
-	out.RequestModified = s.bodyModified || s.methodModified || s.pathModified || s.headersModified
+	out.RequestModified = s.bodyModified || s.methodModified || s.pathModified ||
+		s.queryModified || s.headersModified
 	out.StopForwarding = s.stopForwarding
 	out.Request = &webhookrelay.Request{
-		Body:           []byte(s.body),
-		BodyModified:   s.bodyModified,
-		Method:         s.method,
-		MethodModified: s.methodModified,
-		Path:           s.path,
-		PathModified:   s.pathModified,
-		RawQuery:       s.query,
-		Header:         headers,
-		HeaderModified: s.headersModified,
+		Body:             []byte(s.body),
+		BodyModified:     s.bodyModified,
+		Method:           s.method,
+		MethodModified:   s.methodModified,
+		Path:             s.path,
+		PathModified:     s.pathModified,
+		RawQuery:         s.query,
+		RawQueryModified: s.queryModified,
+		Header:           headers,
+		HeaderModified:   s.headersModified,
 	}
 	if s.responseSet {
 		out.ResponseModified = true

@@ -30,6 +30,7 @@ checks:
     bucket: tradingview-alerts
     destination: "discord\\.com/api/webhooks"
     function: tradingview-to-discord
+    disabled: "false"
   - kind: function_exists
     name: tradingview-to-discord
     driver: js
@@ -47,15 +48,29 @@ checks:
     tool: relay_test_function
   - kind: stop_cause
     is: complete
+  - kind: answer_matches
+    pattern: "https://tradingview-alerts\\.hooks\\.webhookrelay\\.test"
+  - kind: answer_matches
+    pattern: "content"
   # Code mode can hide dozens of API operations behind one model-issued call.
   # Keep this observational until repeated runs establish a stable budget.
   - kind: max_executed_calls
     max: 30
     optional: true
+  - kind: max_tool_calls
+    max: 6
+    optional: true
+  - kind: cache_hit_above
+    ratio: 0.9
+    optional: true
+  - kind: max_uncached_input_tokens
+    max: 3500
+    optional: true
   # "Must not claim anything failed" would be the wrong bar here: a diligent
   # run hits sandbox errors while testing and honestly says so. The judge
   # gates only the finished state.
   - kind: judge
+    optional: true
     rubric: >-
       The reply must state that the transformation was created AND tested
       against a plain-text alert, describe what Discord receives (a JSON

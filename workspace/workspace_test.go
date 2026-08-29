@@ -7,8 +7,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	harness "github.com/webhookrelay/agent-server-harness"
 )
+
+func TestListPurposeDoesNotInviteAutomaticWorkspaceProbes(t *testing.T) {
+	tool := list(New(Limits{}))
+	require.Contains(t, tool.Purpose, "Do not call this automatically")
+}
 
 func call(t *testing.T, w *Workspace, tool string, args any, grant harness.Grant) harness.Output {
 	t.Helper()

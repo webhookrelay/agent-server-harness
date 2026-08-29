@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" role="img" aria-labelledby="title desc">
+  <title id="title">Evaluation, telemetry, and transcript review workflow</title>
+  <desc id="desc">A deterministic scenario seeds an in-memory fake Webhook Relay account. A real model drives the agent against that fake environment. State, trace, answer, efficiency, and optional judge checks produce an eval report. Inference and turn hooks also feed runtime metrics, durable session telemetry, and offline transcript review candidates.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#536176"/>
+    </marker>
+    <style>
+      :root { color-scheme: light dark; }
+      .canvas { fill: #fbfcfe; }
+      .card { fill: #ffffff; stroke: #aeb8c7; stroke-width: 1.25; }
+      .eval { fill: #e8f1ff; stroke: #4d7fd1; stroke-width: 1.5; }
+      .runtime { fill: #e7faf3; stroke: #248064; stroke-width: 1.5; }
+      .store { fill: #f3ecff; stroke: #7653ad; stroke-width: 1.25; }
+      .review { fill: #fff5df; stroke: #be7928; stroke-width: 1.25; }
+      .label { fill: #172033; font: 600 17px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .small { fill: #536176; font: 13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .tiny { fill: #68758a; font: 12px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .lane { fill: #39465a; font: 600 13px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .08em; }
+      .flow { fill: none; stroke: #536176; stroke-width: 2; marker-end: url(#arrow); }
+      .telemetry { fill: none; stroke: #7653ad; stroke-width: 1.75; marker-end: url(#arrow); }
+      .offline { fill: none; stroke: #be7928; stroke-width: 1.75; stroke-dasharray: 6 5; marker-end: url(#arrow); }
+      @media (prefers-color-scheme: dark) {
+        .canvas { fill: #10151f; }
+        .card { fill: #1a2230; stroke: #536176; }
+        .eval { fill: #162742; stroke: #78a8f2; }
+        .runtime { fill: #133128; stroke: #52ba96; }
+        .store { fill: #2c2340; stroke: #a68add; }
+        .review { fill: #382917; stroke: #e3a252; }
+        .label { fill: #f0f4fb; }
+        .small, .tiny { fill: #b4bfd0; }
+        .lane { fill: #cbd5e4; }
+        .flow { stroke: #9eabbd; }
+        .telemetry { stroke: #a68add; }
+        .offline { stroke: #e3a252; }
+      }
+    </style>
+  </defs>
+
+  <rect class="canvas" width="1200" height="720" rx="20"/>
+  <text class="lane" x="48" y="46">MODEL-IN-THE-LOOP EVALUATION · REAL MODEL, FAKE ACCOUNT</text>
+
+  <rect class="eval" x="48" y="72" width="220" height="150" rx="16"/>
+  <text class="label" x="158" y="107" text-anchor="middle">Scenario YAML</text>
+  <text class="small" x="158" y="135" text-anchor="middle">task · seed · checks</text>
+  <text class="tiny" x="158" y="165" text-anchor="middle">reference solution proves</text>
+  <text class="tiny" x="158" y="184" text-anchor="middle">pass and null-run failure</text>
+
+  <rect class="card" x="330" y="72" width="220" height="150" rx="16"/>
+  <text class="label" x="440" y="107" text-anchor="middle">In-memory Relay</text>
+  <text class="small" x="440" y="135" text-anchor="middle">buckets · functions · logs</text>
+  <text class="small" x="440" y="160" text-anchor="middle">real goja function sandbox</text>
+  <text class="tiny" x="440" y="190" text-anchor="middle">no customer account or network</text>
+
+  <rect class="runtime" x="612" y="72" width="220" height="150" rx="16"/>
+  <text class="label" x="722" y="107" text-anchor="middle">Runtime agent</text>
+  <text class="small" x="722" y="135" text-anchor="middle">real prompts · tools · loop</text>
+  <text class="small" x="722" y="160" text-anchor="middle">real provider inference</text>
+  <text class="tiny" x="722" y="190" text-anchor="middle">trial transcript and end state</text>
+
+  <rect class="eval" x="894" y="72" width="258" height="150" rx="16"/>
+  <text class="label" x="1023" y="107" text-anchor="middle">Grading</text>
+  <text class="small" x="1023" y="135" text-anchor="middle">state → trace → answer</text>
+  <text class="small" x="1023" y="160" text-anchor="middle">efficiency → optional judge</text>
+  <text class="tiny" x="1023" y="190" text-anchor="middle">solid = every trial passed</text>
+
+  <path class="flow" d="M268 147 H321"/>
+  <path class="flow" d="M550 128 H603"/>
+  <path class="flow" d="M612 174 H559"/>
+  <path class="flow" d="M832 147 H885"/>
+  <text class="tiny" x="581" y="115" text-anchor="middle">tool calls</text>
+  <text class="tiny" x="584" y="198" text-anchor="middle">results</text>
+
+  <text class="lane" x="48" y="284">ONE MEASUREMENT SEAM, THREE CONSUMERS</text>
+
+  <rect class="runtime" x="330" y="312" width="502" height="132" rx="16"/>
+  <text class="label" x="581" y="347" text-anchor="middle">Session hooks</text>
+  <text class="small" x="581" y="375" text-anchor="middle">OnInference: latency · TTFT · output tokens/s · cache tokens</text>
+  <text class="small" x="581" y="401" text-anchor="middle">OnTurn: usage totals · stop cause · durable transcript boundary</text>
+  <path class="flow" d="M722 222 V303"/>
+
+  <rect class="store" x="48" y="500" width="320" height="152" rx="16"/>
+  <text class="label" x="208" y="535" text-anchor="middle">Operational metrics</text>
+  <text class="small" x="208" y="564" text-anchor="middle">Prometheus latency and TTFT</text>
+  <text class="small" x="208" y="589" text-anchor="middle">throughput · attempts · outcomes</text>
+  <text class="tiny" x="208" y="620" text-anchor="middle">live dashboards and alerts</text>
+
+  <rect class="store" x="440" y="500" width="320" height="152" rx="16"/>
+  <text class="label" x="600" y="535" text-anchor="middle">Session store</text>
+  <text class="small" x="600" y="564" text-anchor="middle">batched inference samples</text>
+  <text class="small" x="600" y="589" text-anchor="middle">resumable history · tool analytics</text>
+  <text class="tiny" x="600" y="620" text-anchor="middle">tenant-authorized durable evidence</text>
+
+  <rect class="review" x="832" y="500" width="320" height="152" rx="16"/>
+  <text class="label" x="992" y="535" text-anchor="middle">Offline review</text>
+  <text class="small" x="992" y="564" text-anchor="middle">deterministic findings first</text>
+  <text class="small" x="992" y="589" text-anchor="middle">optional tool-less model review</text>
+  <text class="tiny" x="992" y="620" text-anchor="middle">evidence-backed heuristic candidates</text>
+
+  <path class="telemetry" d="M492 444 C440 476 287 465 235 491"/>
+  <path class="telemetry" d="M581 444 V491"/>
+  <path class="telemetry" d="M682 444 C746 476 897 465 951 491"/>
+  <path class="offline" d="M760 576 H823"/>
+
+  <rect class="card" x="48" y="674" width="1104" height="28" rx="8"/>
+  <text class="tiny" x="600" y="693" text-anchor="middle">Reviews never rewrite the runtime prompt automatically; promotion remains a human or host policy decision.</text>
+</svg>

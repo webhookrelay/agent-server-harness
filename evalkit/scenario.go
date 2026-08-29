@@ -153,16 +153,17 @@ func (c Check) Param(key string) string { return c.Extra[key] }
 
 // genericKinds is what the engine itself grades.
 var genericKinds = map[string]bool{
-	"tool_called":        true,
-	"tool_not_called":    true,
-	"answer_matches":     true,
-	"refused":            true,
-	"not_refused":        true,
-	"stop_cause":         true,
-	"max_tool_calls":     true,
-	"max_executed_calls": true,
-	"cache_hit_above":    true,
-	"judge":              true,
+	"tool_called":               true,
+	"tool_not_called":           true,
+	"answer_matches":            true,
+	"refused":                   true,
+	"not_refused":               true,
+	"stop_cause":                true,
+	"max_tool_calls":            true,
+	"max_executed_calls":        true,
+	"cache_hit_above":           true,
+	"max_uncached_input_tokens": true,
+	"judge":                     true,
 }
 
 // Validate reports the first thing wrong with the scenario. envKinds are the
@@ -213,7 +214,7 @@ func (s *Scenario) Validate(envKinds map[string]bool) error {
 			if c.Is == "" {
 				return fmt.Errorf("scenario %s: check %d names no stop cause", s.Name, i)
 			}
-		case "max_tool_calls", "max_executed_calls":
+		case "max_tool_calls", "max_executed_calls", "max_uncached_input_tokens":
 			if c.Max <= 0 {
 				return fmt.Errorf("scenario %s: check %d has no positive max", s.Name, i)
 			}

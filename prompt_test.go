@@ -13,3 +13,11 @@ func TestPromptIncludesHostIdentityVerbatim(t *testing.T) {
 	require.Contains(t, prompt, "## Host identity\n\n"+identity)
 	require.Equal(t, 1, strings.Count(prompt, identity))
 }
+
+func TestPromptDiscouragesRepeatedReadsAndEphemeralWorkspaceChurn(t *testing.T) {
+	prompt := BuildPrompt(Brief{Grant: Assistant, Workspace: true})
+	require.Contains(t, prompt, "do not repeat a read or documentation")
+	require.Contains(t, prompt, "list or write scratch files")
+	require.Contains(t, prompt, "do not add optional fields")
+	require.Contains(t, prompt, "One passing realistic example is enough")
+}
