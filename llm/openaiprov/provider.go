@@ -9,6 +9,7 @@ package openaiprov
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,11 @@ type Config struct {
 	Model string
 	// MaxTokens caps a single turn. Request.MaxTokens overrides it per call.
 	MaxTokens int
+	// ContextTokens enables automatic harness compaction at this deployment's
+	// actual context window. Zero leaves compaction policy to the host.
+	ContextTokens int
+	// Pricing is optional and used only for cache-cost telemetry estimates.
+	Pricing *llm.Pricing
 	// Timeout bounds one inference call. Zero means 120s: local models can be
 	// slow, and the session's TurnTimeout is the real ceiling.
 	Timeout time.Duration
@@ -58,6 +64,7 @@ type Provider struct {
 	maxTokens           int
 	effort              string
 	thinkingTokenBudget int
+	info                llm.ModelInfo
 }
 
 // New builds a provider.
@@ -74,6 +81,11 @@ func New(cfg Config) *Provider {
 	if maxTokens <= 0 {
 		maxTokens = DefaultMaxTokens
 	}
+	var pricing *llm.Pricing
+	if cfg.Pricing != nil {
+		copy := *cfg.Pricing
+		pricing = &copy
+	}
 	return &Provider{
 		client:              client,
 		baseURL:             strings.TrimRight(cfg.BaseURL, "/"),
@@ -82,18 +94,47 @@ func New(cfg Config) *Provider {
 		maxTokens:           maxTokens,
 		effort:              cfg.ReasoningEffort,
 		thinkingTokenBudget: cfg.ThinkingTokenBudget,
+		info: llm.ModelInfo{
+			ContextTokens: cfg.ContextTokens, MaxOutputTokens: maxTokens,
+			SupportsTools:     true,
+			SupportsReasoning: cfg.ReasoningEffort != "" || cfg.ThinkingTokenBudget > 0,
+			Pricing:           pricing,
+		},
 	}
 }
 
 func (p *Provider) Name() string { return "openai-compat/" + p.model }
+func (p *Provider) ModelInfo() llm.ModelInfo {
+	info := p.info
+	if info.Pricing != nil {
+		copy := *info.Pricing
+		info.Pricing = &copy
+	}
+	return info
+}
 
 // --- wire types ---
 
 type wireMessage struct {
-	Role       string         `json:"role"`
-	Content    string         `json:"content"`
+	Role string `json:"role"`
+	// Content is a plain string unless the message carries attachments, in
+	// which case it becomes the parts array. Keeping the string form for the
+	// common case matters: it is what every OpenAI-compatible server has been
+	// tested against, and it leaves the cached prefix byte-identical.
+	Content    any            `json:"content"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+// wirePart is one element of a multimodal content array.
+type wirePart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *wireImageURL `json:"image_url,omitempty"`
+}
+
+type wireImageURL struct {
+	URL string `json:"url"`
 }
 
 type wireToolCall struct {
@@ -163,6 +204,11 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
+	}
+	for i, m := range req.Messages {
+		if err := llm.ValidateAttachments(m.Role, m.Attachments); err != nil {
+			return nil, fmt.Errorf("openaiprov: message %d: %w", i, err)
+		}
 	}
 
 	wreq := wireRequest{
@@ -296,12 +342,35 @@ func toWireMessages(system string, messages []llm.Message) []wireMessage {
 					Content:    tr.Content,
 				})
 			}
-			if m.Text != "" {
+			if len(m.Attachments) > 0 {
+				out = append(out, wireMessage{Role: "user", Content: toWireParts(m)})
+			} else if m.Text != "" {
 				out = append(out, wireMessage{Role: "user", Content: m.Text})
 			}
 		}
 	}
 	return out
+}
+
+// toWireParts renders a user message that carries attachments. Images go in as
+// data URLs rather than links: the harness never asks a model provider to fetch
+// a URL on its behalf, because that request leaves from the provider's network
+// and skips the dialer where the SSRF check lives.
+func toWireParts(m llm.Message) []wirePart {
+	parts := make([]wirePart, 0, len(m.Attachments)+1)
+	// Images first, question last — the same ordering the Anthropic path uses.
+	for _, a := range m.Attachments {
+		parts = append(parts, wirePart{
+			Type: "image_url",
+			ImageURL: &wireImageURL{
+				URL: "data:" + a.MediaType + ";base64," + base64.StdEncoding.EncodeToString(a.Data),
+			},
+		})
+	}
+	if m.Text != "" {
+		parts = append(parts, wirePart{Type: "text", Text: m.Text})
+	}
+	return parts
 }
 
 func toWireTools(tools []llm.ToolDef) []wireTool {

@@ -24,6 +24,12 @@ type Call struct {
 	// Needs is the scope the resolved tool requires. The kit fills it before
 	// any guard runs, so a guard can inspect what is being asked for.
 	Needs Scope
+	// Correlation fields are harness-generated metadata. They never influence
+	// authorization and contain no arguments or customer content.
+	CallID    string
+	TurnID    string
+	RequestID string
+	Iteration int
 }
 
 // Runner executes a call.
@@ -101,6 +107,17 @@ func (k *Kit) Find(name string) (Tool, bool) {
 
 // Run resolves, authorizes and executes one call.
 func (k *Kit) Run(ctx context.Context, call Call) Output {
+	if parent, ok := CallTrace(ctx); ok {
+		if call.TurnID == "" {
+			call.TurnID = parent.TurnID
+		}
+		if call.Iteration == 0 {
+			call.Iteration = parent.Iteration
+		}
+		if call.RequestID == "" {
+			call.RequestID = parent.RequestID
+		}
+	}
 	tool, ok := k.byName[call.Tool]
 	if !ok {
 		// The model naming a tool that does not exist is its mistake to
@@ -131,7 +148,9 @@ func (k *Kit) execute(tool Tool) Runner {
 		// so a tool that dispatches nested calls — code mode running a
 		// program of tool calls — authorizes them against what this call was
 		// actually permitted, not against a stale copy.
-		return invokeSafely(withCallGrant(ctx, call.Grant), tool, call.Args)
+		ctx = withCallGrant(ctx, call.Grant)
+		ctx = withCallTrace(ctx, call)
+		return invokeSafely(ctx, tool, call.Args)
 	}
 }
 
@@ -147,6 +166,23 @@ func withCallGrant(ctx context.Context, g Grant) context.Context {
 func CallGrant(ctx context.Context) (Grant, bool) {
 	g, ok := ctx.Value(grantKey{}).(Grant)
 	return g, ok
+}
+
+type callTraceKey struct{}
+
+func withCallTrace(ctx context.Context, call Call) context.Context {
+	return context.WithValue(ctx, callTraceKey{}, call)
+}
+
+// CallTrace returns content-free correlation metadata for the current tool
+// call. Nested dispatchers inherit the turn and iteration through Kit.Run.
+func CallTrace(ctx context.Context) (Call, bool) {
+	call, ok := ctx.Value(callTraceKey{}).(Call)
+	if ok {
+		call.Args = nil
+		call.Grant = Grant{}
+	}
+	return call, ok
 }
 
 // Refusal builds the output for a call stopped by authorization. Feedback,
@@ -259,14 +295,18 @@ func LimitOutput(maxBytes int, spill func(ctx context.Context, call Call, full s
 
 // Trace is a record of one completed call, refused or not.
 type Trace struct {
-	Tool     string
-	Needs    Scope
-	Grant    string
-	Refused  bool
-	Failed   bool
-	Missing  Scope
-	Duration time.Duration
-	Summary  string
+	Tool      string
+	Needs     Scope
+	Grant     string
+	Refused   bool
+	Failed    bool
+	Missing   Scope
+	Duration  time.Duration
+	Summary   string
+	CallID    string
+	TurnID    string
+	RequestID string
+	Iteration int
 }
 
 // Record reports every call to fn. Install it to get the authorization trail:
@@ -280,6 +320,7 @@ func Record(fn func(ctx context.Context, t Trace)) Guard {
 				Tool: call.Tool, Needs: call.Needs, Grant: call.Grant.Label(),
 				Refused: out.Refused, Failed: out.Failed, Missing: out.Missing,
 				Duration: time.Since(started), Summary: out.summary(),
+				CallID: call.CallID, TurnID: call.TurnID, RequestID: call.RequestID, Iteration: call.Iteration,
 			})
 			return out
 		}

@@ -109,12 +109,11 @@ tool invocation.
 | `sessionstore` | durable histories, inference telemetry, tool analytics and reviews |
 | `sessionreview` | offline transcript findings and heuristic candidates |
 | `evalkit` | product-neutral scenario execution, grading and reports |
-| `tools/relay` | Webhook Relay API tools |
 | `tools/codemode` | opt-in synchronous orchestration over the same `Kit.Run` path |
-| `tools/docs` | webhookrelay.com documentation |
 | `tools/knowledge` | cached host-authorized llms.txt catalogs and child pages |
 | `tools/web` | Exa search, guarded fetch |
-| `cmd/relayagent` | CLI and reference host |
+| `examples/whr-agent` | the Webhook Relay agent: assembly, its `relay` and `docs` tool groups, SQLite resume, CLI |
+| `cmd/relayagent` | four lines calling `examples/whr-agent/cli` |
 
 The root package imports neither `tools/...` nor `workspace`. Tools are handed
 in at construction — that is what keeps the agent's reach an explicit decision
@@ -178,8 +177,12 @@ The CLI implements the first, so the flow is demonstrated end to end.
 
 ## 7. Tools
 
-**`tools/relay`** — buckets, inputs, outputs, functions, schedules, delivery
-logs, account. Two are worth calling out:
+Generic groups live in `tools/`; the Webhook Relay ones live beside the agent
+that uses them, in `examples/whr-agent`. The test for which is which: could a
+second, unrelated product take the group as a dependency?
+
+**`examples/whr-agent/relay`** — buckets, inputs, outputs, functions, function
+configuration, schedules, delivery logs, account. Three are worth calling out:
 
 - `relay_test_function` is the closest thing to a REPL the agent gets, and the
   reason it can be trusted to author code. The write-run-fix loop happens
@@ -189,8 +192,21 @@ logs, account. Two are worth calling out:
 - `relay_delivery_log` is the antidote to guessing. Before writing a
   transformation, the agent can read a request that *actually arrived* on this
   account, rather than a documented payload or an imagined one.
+- `relay_delivery` is where a diagnosis ends up. The list view clips bodies and
+  carries no headers at all, and a signature mismatch or a content-type problem
+  is a header problem; this returns one delivery whole. It is also the only
+  view of what a transformation produced in production, because the stored
+  request is the forwarded one, after any function on the input ran. There is
+  no separate function-log stream to read: the API does not expose one, and a
+  tool pretending otherwise would produce an agent confidently reporting logs
+  it never saw.
 
-**`tools/docs`** — `docs_read`, locked to `webhookrelay.com`, preferring the
+`relay_function_config` lists the names of the variables a function reads with
+`cfg.get("KEY")` — never their values, which are the credentials the mechanism
+exists to keep out of function source, and equally out of a context window and
+a stored transcript.
+
+**`examples/whr-agent/docs`** — `docs_read`, locked to `webhookrelay.com`, preferring the
 `.md` rendering, with `/llms.txt` as the index. The host allowlist is a constant
 rather than configuration: making it configurable would quietly turn it into a
 general fetcher with none of the guards the web package carries.
@@ -331,6 +347,27 @@ The useful conclusions are narrower than “maximize the percentage”:
 
 ![Evaluation and observability workflow: model-in-the-loop grading and runtime telemetry share the same measurement seam](docs/diagrams/eval-observability-workflow.svg)
 
+The durability/analysis follow-up closes six concrete harness gaps:
+
+1. Interrupted sequential batches now preserve the distinction between the
+   first missing result (outcome unknown) and every later call (never run).
+2. A session-bound durable inbox admits idempotent prompt IDs through
+   `accepted → running → settled`; running work resumes from its checkpoint
+   without appending the user request twice.
+3. Per-attempt telemetry attributes cache misses with a content-free prefix
+   hash, expected reusable/missed tokens, idle/prefix/provider changes and
+   optional estimated USD waste.
+4. Providers can expose minimal `ModelInfo`—context/output limits, tool and
+   reasoning support, optional pricing—without a model-name catalog. Session
+   compaction derives its window from that metadata when available.
+5. Review findings have normalized rows and count/session aggregation across
+   an explicit host-authorized set of session IDs; an empty set cannot become
+   an accidental all-tenant query.
+6. Durable provider and tool rows share turn, iteration, request and call IDs.
+   Prometheus labels stay low-cardinality.
+
+![Durable session workflow: admission, recovery, correlated telemetry, and offline finding aggregation](docs/diagrams/durable-session-workflow.svg)
+
 Next experiments, in order:
 
 - validate the 256-token reasoning cap with at least three trials each across
@@ -338,7 +375,8 @@ Next experiments, in order:
 - run cold, warmed sequential and warmed concurrent profiles separately so
   cache locality is not averaged into one misleading number;
 - correlate provider KV-cache capacity and queue scheduling with after-first
-  cache misses before changing the stable prompt prefix again;
+  cache misses using the new prefix/idle/provider attribution before changing
+  the stable prompt prefix again;
 - set regression thresholds on solid pass rate, uncached input, model calls and
   p50/p95 TTFT—not cache ratio alone; and
 - promote a transcript-review heuristic only after the same evidence-backed
@@ -355,8 +393,8 @@ Next experiments, in order:
 - [x] Turn loop with stop-reason and truncation handling
 - [x] In-memory workspace with quotas and origin rules
 - [x] Playbook loading and progressive disclosure
-- [x] `tools/relay`, `tools/docs`, `tools/web`
-- [x] CLI: `ask`, `chat`, `serve`, `tools`, `playbooks`, `check`
+- [x] `examples/whr-agent/relay`, `examples/whr-agent/docs`, `tools/web`
+- [x] CLI: `ask`, `chat`, `serve`, `sessions`, `tools`, `playbooks`, `check`
 
 **Phase 2 — production fit (done, except the release chore)**
 - [x] Context compaction at the token ceiling (`CompactPolicy`: anchored
@@ -369,6 +407,11 @@ Next experiments, in order:
 - [x] Persist sessions so a conversation survives a process restart
       (`sessionstore/`: gorm-backed, `Setup.History` + synchronous
       `Setup.OnCheckpoint` at every durable boundary + `Setup.OnTurn` totals)
+- [x] Persist prompt admission before queueing (`PromptAdmissions` and
+      `sessionstore.Admissions`: idempotent accepted/running/settled records,
+      automatic recovery, and resume without duplicate user text)
+- [x] Reconcile interrupted sequential tool batches honestly (first missing
+      outcome unknown; subsequent missing calls explicitly never run)
 - [x] Cut a `webhookrelay-go` release and drop the `replace` directive
       (v0.6.0: crons, webhook logs, bearer auth, plus `WithContext`,
       `InvokeFunction` name resolution and `WithRateLimit` from PR #10)
@@ -391,6 +434,14 @@ Next experiments, in order:
 - [x] Provider-performance telemetry: per-attempt latency and failures, true
       streamed TTFT for text/reasoning/tool calls, output tokens/sec,
       Prometheus collectors, eval reports and batched sessionstore persistence
+- [x] Content-free trace correlation and cache-miss attribution (turn/request/
+      call IDs; prefix hash, expected and missed tokens, idle/prefix/provider
+      changes, and optional price-based wasted-cost estimate)
+- [x] Provider-advertised minimal model metadata (`llm.ModelInfo`) for automatic
+      compaction limits, feature visibility and optional pricing without a
+      centrally maintained model catalog
+- [x] Cross-session finding analytics with normalized finding rows and grouped
+      stats, always bounded to explicit host-authorized session IDs
 - [x] Cache/loop optimization from live transcript evidence: content-derived
       system-and-tools affinity keys, aggregate plus after-first and uncached
       input reporting, optional reasoning effort/budget controls, bounded

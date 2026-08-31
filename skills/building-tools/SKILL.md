@@ -199,7 +199,7 @@ return harness.Problem(
     "and check it exists.", action, err), nil
 ```
 
-`tools/relay/client.go` has a shared `failed(action, err)` for this.
+`examples/whr-agent/relay/client.go` has a shared `failed(action, err)` for this.
 
 ### A failed *result* can still be a successful *call*
 

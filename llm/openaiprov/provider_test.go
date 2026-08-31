@@ -213,3 +213,78 @@ func TestMissingArgumentsBecomeAnEmptyObject(t *testing.T) {
 		t.Fatalf("empty arguments not normalised: %q", resp.Message.ToolCalls[0].Input)
 	}
 }
+
+const plainBody = `{"choices":[{"message":{"content":"I see a 502 in the screenshot"},
+  "finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`
+
+func TestAttachmentsBecomeContentPartsAndTextStaysAString(t *testing.T) {
+	var captured map[string]any
+	p := serve(t, 200, plainBody, &captured)
+
+	_, err := p.Infer(context.Background(), llm.Request{
+		System: "you are a test agent",
+		Messages: []llm.Message{{
+			Role: llm.RoleUser, Text: "what failed here?",
+			Attachments: []llm.Attachment{{
+				MediaType: "image/png", Data: []byte{0x89, 0x50, 0x4e, 0x47}, Name: "shot.png",
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Infer: %v", err)
+	}
+
+	messages := captured["messages"].([]any)
+	// The system message keeps the plain-string form, so the cached prefix is
+	// byte-identical to a text-only conversation.
+	if _, ok := messages[0].(map[string]any)["content"].(string); !ok {
+		t.Fatalf("system content should stay a string, got %T", messages[0].(map[string]any)["content"])
+	}
+
+	parts := messages[1].(map[string]any)["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("want image part then text part, got %d parts", len(parts))
+	}
+	image := parts[0].(map[string]any)
+	if image["type"] != "image_url" {
+		t.Fatalf("images come first, got %v", image["type"])
+	}
+	url := image["image_url"].(map[string]any)["url"].(string)
+	// A data URL, never a link: the harness does not ask a provider to fetch
+	// anything on its behalf, because that request skips our dialer.
+	if want := "data:image/png;base64,iVBORw=="; url != want {
+		t.Fatalf("url = %q, want %q", url, want)
+	}
+	if text := parts[1].(map[string]any); text["type"] != "text" || text["text"] != "what failed here?" {
+		t.Fatalf("text part = %v", text)
+	}
+}
+
+func TestTextOnlyMessagesKeepTheStringWireForm(t *testing.T) {
+	var captured map[string]any
+	p := serve(t, 200, plainBody, &captured)
+
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hello"}},
+	})
+	if err != nil {
+		t.Fatalf("Infer: %v", err)
+	}
+	messages := captured["messages"].([]any)
+	if content, ok := messages[0].(map[string]any)["content"].(string); !ok || content != "hello" {
+		t.Fatalf("a text-only turn must not change shape, got %#v", messages[0])
+	}
+}
+
+func TestAnUnsendableAttachmentFailsTheRequest(t *testing.T) {
+	p := serve(t, 200, plainBody, nil)
+	_, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{
+			Role: llm.RoleUser, Text: "look",
+			Attachments: []llm.Attachment{{MediaType: "text/csv", Data: []byte("a,b")}},
+		}},
+	})
+	if err == nil {
+		t.Fatal("an unsupported media type must fail loudly, not be dropped")
+	}
+}

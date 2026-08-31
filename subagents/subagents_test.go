@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -344,4 +347,158 @@ func (p *cancelProvider) Infer(ctx context.Context, req llm.Request) (*llm.Respo
 	default:
 		return nil, fmt.Errorf("unexpected task")
 	}
+}
+
+// TestStoppingOneChildLeavesTheBatchUsable is the whole point of per-child
+// cancellation: the user stops one assignment, the parent keeps the others,
+// and the model is told the stop was an instruction rather than a failure.
+func TestStoppingOneChildLeavesTheBatchUsable(t *testing.T) {
+	provider := &parentChildProvider{blocked: make(chan struct{})}
+	group := newTestGroup(t, provider, researchKit(t))
+	parentKit, err := harness.NewKit(researchTools(), group.Tools())
+	require.NoError(t, err)
+
+	sess, err := harness.NewSession(t.Context(), harness.Setup{
+		Provider: provider, Kit: parentKit, Grant: harness.Assistant,
+		Prompt: "you are the parent agent", Logger: quietLogger(),
+	}, harness.Budget{MaxIterations: 4, TurnTimeout: 10 * time.Second})
+	require.NoError(t, err)
+	defer sess.Close()
+
+	starts := make(chan harness.Event, 8)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for ev := range sess.Events() {
+			if ev.Type == harness.EventChildStart {
+				starts <- ev
+			}
+			if ev.Type == harness.EventDone {
+				return
+			}
+		}
+	}()
+	require.NoError(t, sess.Send("research both angles"))
+
+	// Both assignments are visible to the client before either has finished.
+	byTask := map[string]string{}
+	for range 2 {
+		select {
+		case ev := <-starts:
+			byTask[ev.Text] = ev.Child
+		case <-time.After(5 * time.Second):
+			t.Fatal("the client was not told about both children")
+		}
+	}
+	require.Len(t, byTask, 2)
+
+	select {
+	case <-provider.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the blocked assignment never reached its second step")
+	}
+	require.NoError(t, sess.CancelChild(byTask["blocked research"]))
+	<-drained
+
+	var body BatchResult
+	require.NoError(t, json.Unmarshal([]byte(provider.toolResult()), &body))
+	require.Len(t, body.Results, 2)
+	byIndex := map[string]Result{}
+	for _, result := range body.Results {
+		byIndex[result.Task] = result
+	}
+
+	fast := byIndex["fast research"]
+	require.Equal(t, harness.StopCauseComplete, fast.Status)
+	require.False(t, fast.StoppedByUser)
+	require.Equal(t, "finished evidence", fast.Report)
+
+	stopped := byIndex["blocked research"]
+	require.Equal(t, harness.StopCauseCanceled, stopped.Status)
+	require.True(t, stopped.StoppedByUser)
+	require.Equal(t, byTask["blocked research"], stopped.ChildID)
+	require.Contains(t, stopped.Report, "The user stopped this assignment")
+	require.Contains(t, stopped.Report, "do not restart it")
+	// A stopped child still says what ground it had covered, which is what the
+	// parent needs to decide whether it can continue without it.
+	require.Contains(t, stopped.Report, "docs_read")
+
+	require.Contains(t, body.Warning, "The user stopped 1 of these assignments")
+	require.Contains(t, body.Warning, "ask the user how to proceed")
+	require.False(t, provider.toolResultFailed(), "a human stopping one assignment is not a tool failure")
+}
+
+// parentChildProvider serves the parent session and both children, routing on
+// the child prompt the way a host with one model would.
+type parentChildProvider struct {
+	mu         sync.Mutex
+	result     string
+	failed     bool
+	blocked    chan struct{}
+	blockOnce  sync.Once
+	parentTurn atomic.Int32
+}
+
+func (*parentChildProvider) Name() string { return "parent-child" }
+
+func (p *parentChildProvider) Infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	if strings.Contains(req.System, ChildPrompt) {
+		return p.child(ctx, req)
+	}
+	if p.parentTurn.Add(1) == 1 {
+		return &llm.Response{
+			Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+				ID: "d1", Name: ToolName,
+				Input: json.RawMessage(`{"tasks":["fast research","blocked research"]}`),
+			}}},
+			StopReason: llm.StopToolUse,
+		}, nil
+	}
+	last := req.Messages[len(req.Messages)-1]
+	p.mu.Lock()
+	p.result, p.failed = last.ToolResults[0].Content, last.ToolResults[0].IsError
+	p.mu.Unlock()
+	return &llm.Response{
+		Message:    llm.Message{Role: llm.RoleAssistant, Text: "synthesized what survived"},
+		StopReason: llm.StopEndTurn,
+	}, nil
+}
+
+func (p *parentChildProvider) child(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	switch req.Messages[0].Text {
+	case "fast research":
+		return &llm.Response{
+			Message:    llm.Message{Role: llm.RoleAssistant, Text: "finished evidence"},
+			StopReason: llm.StopEndTurn,
+		}, nil
+	case "blocked research":
+		if len(req.Messages[len(req.Messages)-1].ToolResults) == 0 {
+			return &llm.Response{
+				Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+					{ID: "r1", Name: "docs_read", Input: json.RawMessage(`{}`)},
+				}},
+				StopReason: llm.StopToolUse,
+			}, nil
+		}
+		p.blockOnce.Do(func() { close(p.blocked) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, fmt.Errorf("unexpected assignment %q", req.Messages[0].Text)
+}
+
+func (p *parentChildProvider) toolResult() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.result
+}
+
+func (p *parentChildProvider) toolResultFailed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.failed
+}
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }

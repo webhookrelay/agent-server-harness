@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -39,7 +39,7 @@ func runServe(argv []string) error {
 		return err
 	}
 
-	a, err := build(&o)
+	a, err := o.build()
 	if err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func runServe(argv []string) error {
 	errs := make(chan error, 1)
 	go func() {
 		fmt.Fprintf(os.Stderr, "listening on %s — grant %s, %d tools, %d playbooks\n",
-			*addr, a.grant.Label(), len(a.kit.Available(a.grant)), a.guides.Len())
+			*addr, a.Grant().Label(), len(a.Kit().Available(a.Grant())), a.Playbooks().Len())
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
@@ -82,9 +82,12 @@ func runServe(argv []string) error {
 type askBody struct {
 	Prompt string            `json:"prompt"`
 	Files  map[string]string `json:"files,omitempty"`
+	// Session continues a stored conversation. It needs the server to have been
+	// started with -db; without one there is no history to continue.
+	Session string `json:"session,omitempty"`
 }
 
-func askHandler(a *agent, o *options, active *sessionRegistry) http.HandlerFunc {
+func askHandler(a *host, o *options, active *sessionRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body askBody
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&body); err != nil {
@@ -105,34 +108,29 @@ func askHandler(a *agent, o *options, active *sessionRegistry) http.HandlerFunc 
 		// A per-request agent, so each caller gets its own workspace rather than
 		// reading whatever the last caller uploaded. A real deployment rebuilds
 		// the Webhook Relay client here too, from the authenticated caller.
-		perRequest, err := buildWithKnowledge(o, a.knowledge)
+		perRequest, err := o.buildWith(a.Knowledge())
 		if err != nil {
 			a.logger.Error("wiring failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 		for path, content := range body.Files {
-			if err := perRequest.notes.Seed(path, content); err != nil {
+			if err := perRequest.Workspace().Seed(path, content); err != nil {
 				http.Error(w, fmt.Sprintf("file %s: %v", path, err), http.StatusBadRequest)
 				return
 			}
 		}
 
-		sessionID, err := newPublicSessionID()
-		if err != nil {
-			a.logger.Error("session id failed", "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		setup := perRequest.setup()
-		setup.SessionID = sessionID
-		session, err := harness.NewSession(r.Context(), setup, perRequest.budget)
+		// An empty id means a new conversation; body.Session continues a stored
+		// one, which only works when the host was started with -db.
+		conv, err := perRequest.Start(r.Context(), body.Session)
 		if err != nil {
 			a.logger.Error("session start failed", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		defer session.Close()
+		defer conv.Close()
+		session, sessionID := conv.Session, conv.ID
 		entry := &activeSession{session: session}
 		active.add(sessionID, entry)
 		defer active.remove(sessionID)
@@ -262,7 +260,7 @@ func newPublicSessionID() (string, error) {
 
 // toolsHandler publishes what the agent can do, so a UI can render its
 // capabilities without hard-coding them.
-func toolsHandler(a *agent) http.HandlerFunc {
+func toolsHandler(a *host) http.HandlerFunc {
 	type toolInfo struct {
 		Name      string          `json:"name"`
 		Purpose   string          `json:"purpose"`
@@ -271,16 +269,16 @@ func toolsHandler(a *agent) http.HandlerFunc {
 		Params    json.RawMessage `json:"params"`
 	}
 	return func(w http.ResponseWriter, _ *http.Request) {
-		infos := make([]toolInfo, 0, len(a.kit.Tools()))
-		for _, tool := range a.kit.Tools() {
+		infos := make([]toolInfo, 0, len(a.Kit().Tools()))
+		for _, tool := range a.Kit().Tools() {
 			infos = append(infos, toolInfo{
 				Name: tool.Name, Purpose: tool.Purpose, Needs: tool.Needs.String(),
-				Available: a.grant.Permits(tool.Needs), Params: tool.Params.JSONSchema(),
+				Available: a.Grant().Permits(tool.Needs), Params: tool.Params.JSONSchema(),
 			})
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"grant": a.grant.String(),
+			"grant": a.Grant().String(),
 			"tools": infos,
 		})
 	}

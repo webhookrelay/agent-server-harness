@@ -1,2 +1,6 @@
 eval-report*.json
 *.test
+
+# Local conversation stores written by `relayagent -db`. They hold full
+# transcripts, the same reason eval reports are excluded.
+*.db

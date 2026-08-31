@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -27,7 +27,7 @@ func runTools(argv []string) error {
 		return err
 	}
 
-	a, err := build(&o)
+	a, err := o.build()
 	if err != nil {
 		return err
 	}
@@ -36,7 +36,7 @@ func runTools(argv []string) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 
 	fmt.Fprintln(w, "TOOL\tNEEDS\tADVISOR\tASSISTANT\tCUSTODIAN")
-	for _, tool := range a.kit.Tools() {
+	for _, tool := range a.Kit().Tools() {
 		marks := make([]string, 0, len(grants))
 		for _, g := range grants {
 			if g.Permits(tool.Needs) {
@@ -52,14 +52,14 @@ func runTools(argv []string) error {
 	}
 
 	fmt.Printf("\n%d tools. This session (%s) can use %d of them.\n",
-		len(a.kit.Tools()), a.grant.Label(), len(a.kit.Available(a.grant)))
+		len(a.Kit().Tools()), a.Grant().Label(), len(a.Kit().Available(a.Grant())))
 	if !o.destructive {
 		fmt.Println("Deleting tools are not registered; add -destructive to include them.")
 	}
 
 	if *full {
 		fmt.Println()
-		for _, tool := range a.kit.Tools() {
+		for _, tool := range a.Kit().Tools() {
 			fmt.Printf("── %s  (%s)\n", tool.Name, tool.Needs)
 			fmt.Printf("%s\n", wrap(tool.Purpose, 76, "   "))
 			for _, f := range tool.Params.Fields() {
@@ -92,16 +92,16 @@ func runPlaybooks(argv []string) error {
 		return err
 	}
 
-	a, err := build(&o)
+	a, err := o.build()
 	if err != nil {
 		return err
 	}
-	if a.guides.Len() == 0 {
+	if a.Playbooks().Len() == 0 {
 		fmt.Println("No playbooks loaded. Point -playbooks at a checkout of")
 		fmt.Println("https://github.com/webhookrelay/skills, or set PLAYBOOKS_DIR.")
 		return nil
 	}
-	for _, p := range a.guides.All() {
+	for _, p := range a.Playbooks().All() {
 		fmt.Printf("── %s (%d example files)\n", p.Name, len(p.Files))
 		fmt.Printf("%s\n\n", wrap(strings.Join(strings.Fields(p.Summary), " "), 76, "   "))
 	}
@@ -141,30 +141,35 @@ func runCheck(argv []string) error {
 		report(true, "web search", "EXA_API_KEY unset — web_search and web_research will not be offered")
 	}
 
-	a, err := build(&o)
+	a, err := o.build()
 	if err != nil {
 		report(false, "wiring", err.Error())
 		return err
 	}
-	report(true, "grant", a.grant.String())
+	report(true, "grant", a.Grant().String())
 	report(true, "tools", fmt.Sprintf("%d registered, %d usable by this grant",
-		len(a.kit.Tools()), len(a.kit.Available(a.grant))))
+		len(a.Kit().Tools()), len(a.Kit().Available(a.Grant()))))
+	if a.store != nil {
+		report(true, "conversations", fmt.Sprintf("stored in %s; -resume continues the last one", o.db))
+	} else {
+		report(true, "conversations", "in memory — set -db or RELAYAGENT_DB to make them resumable")
+	}
 
-	if a.guides.Len() > 0 {
+	if a.Playbooks().Len() > 0 {
 		report(true, "playbooks", fmt.Sprintf("%d loaded: %s",
-			a.guides.Len(), strings.Join(a.guides.Names(), ", ")))
+			a.Playbooks().Len(), strings.Join(a.Playbooks().Names(), ", ")))
 	} else {
 		report(true, "playbooks", "none loaded — set -playbooks or PLAYBOOKS_DIR")
 	}
 
-	entries, bytes := a.notes.Usage()
+	entries, bytes := a.Workspace().Usage()
 	report(true, "workspace", fmt.Sprintf("in memory, %d files, %d bytes, no disk backing",
 		entries, bytes))
 
 	// One real API call, so a bad key fails here rather than mid-conversation.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out := a.kit.Run(ctx, harness.Call{Tool: "relay_account", Grant: a.grant})
+	out := a.Kit().Run(ctx, harness.Call{Tool: "relay_account", Grant: a.Grant()})
 	if out.Failed {
 		report(false, "Webhook Relay API", out.Body)
 		return fmt.Errorf("could not reach the Webhook Relay API")

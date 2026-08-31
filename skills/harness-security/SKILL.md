@@ -111,7 +111,7 @@ agent do more".
 | Reaching your filesystem | No tool takes a path; `workspace` makes no `os` call | `workspace/workspace.go` |
 | Reaching your internal network | Address check in `DialContext`, not before the request | `tools/web/safe.go` |
 | Reaching another tenant | Client built per request from the authenticated caller | host `build()` |
-| Credentials in the context | Tools project SDK types; never return the raw record | `tools/relay/*.go` |
+| Credentials in the context | Tools project SDK types; never return the raw record | `examples/whr-agent/relay/*.go` |
 | Executing customer code | Runs in Webhook Relay's goja sandbox, never in-process | `relay_test_function` |
 | A panicking dependency | `recover()` in `invokeSafely` and the session goroutine | `kit.go`, `session.go` |
 | Runaway cost or looping | Iteration, token, per-call and per-turn budgets | `session.go` |

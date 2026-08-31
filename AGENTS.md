@@ -10,9 +10,11 @@ Instructions for agents and humans working **on** this repository.
 
 ## 1. What this is
 
-An embeddable Go agent that drives [Webhook Relay](https://webhookrelay.com),
-running as a goroutine **inside a backend process**. It is a library first;
-`cmd/relayagent` is the CLI and the reference host.
+An embeddable Go agent harness, running as a goroutine **inside a backend
+process**. It is a library first. The agent it was built for — the one driving
+[Webhook Relay](https://webhookrelay.com) — lives in `examples/whr-agent`,
+along with the two tool groups that know what Webhook Relay is;
+`cmd/relayagent` is four lines that call its CLI.
 
 The agent has **no shell**, and by default no filesystem and no in-process
 code execution. The two exceptions are opt-in and host-constructed: `tools/fs`,
@@ -65,7 +67,9 @@ grow clever. Some standing preferences, so you don't have to guess:
 - **Generic core, product edges.** When a piece could serve any agent product
   (`evalkit`, `harnesstest`, `observe`), keep the Webhook Relay knowledge out
   of it and plug it in from the edge. That split has already paid for itself
-  twice; protect it.
+  several times; protect it. The test is whether a second, unrelated product
+  could take the piece as a dependency — if not, it belongs in `examples/`,
+  which is why `relay` and `docs` are no longer under `tools/`.
 - **Ambitious ideas are welcome; complexity must pay rent.** Propose the bigger
   design — but the burden of proof is on the added moving part, not on the
   simple version.
@@ -91,6 +95,8 @@ commits, and answers.
 | **workspace / memory / files** | Three storage-shaped things; don't say one for another. The *workspace* (`notes` domain) is session-scoped and in-memory. *Memory* (`memory` domain) is tenant-scoped facts that persist across sessions. *Files* (`files` domain) is `tools/fs`, a host-constructed virtual filesystem. |
 | **playbook** | A runtime guide loaded by the `playbooks/` package from [webhookrelay/skills](https://github.com/webhookrelay/skills) that teaches the *runtime agent* to drive the product. |
 | **skill** | A document in `skills/` that teaches a *developer* (human or agent) to build this harness. Playbooks and skills are different things; see §12. |
+| **specialist** | A named sub-agent the parent calls as one tool: a focused prompt plus its own kit, from `specialists/`. Neither a skill nor a playbook — it is code and capability, not a document. The parent sees N specialists instead of N×M tools. |
+| **attachment** | Non-text content on a *user* message — an image the host attached. Bytes, never a URL: see `llm.Attachment`. Not to be confused with *files* (`tools/fs`), which the agent reads and writes itself. |
 | **test** | Deterministic, no network, no credentials, runs in CI. Proves the machinery. |
 | **eval** | Model-in-the-loop QA (`evals/`, `cmd/agenteval`). Calls a real model against an in-memory fake Relay API; costs money; never runs in CI. Proves behaviour. |
 | **scenario / seed / trial** | One eval task in YAML / the fake account state before the agent arrives / one graded run of it. |
@@ -129,6 +135,7 @@ host backend
 | `Kit` | The assembled set of tools a session runs against. `Kit.Run` is the sole execution path: resolve, guard chain, grant check, panic containment. |
 | `Guard` | Host-installed middleware around every run — `AskFirst`, `Restrict`, `LimitDuration`, `LimitOutput`, `Record`. The grant check is **not** a guard: it lives inside `Kit.Run` so no host can forget it. |
 | `Session` | One conversation, bounded by a `Budget`, emitting `Event`s. |
+| `Child` | A sub-agent session running inside a tool call, registered with its parent so a host can watch it on the same event stream and stop it alone. Stopping is a signal the tool unwinds gracefully, not a kill. |
 | `Budget` | Per-session limits — iterations, wall clock, tokens, and `MaxRepeats`, the doom-loop bound. Exhaustion is a named `StopCause`, never a silent success. |
 
 ### Invariants
@@ -153,6 +160,9 @@ refactor.
    half-written.
 9. **Budget exhaustion never reports success.** `StopCause` says what happened
    and the agent says so in prose.
+10. **An event carrying `Child` is a sub-agent's work, never the parent's.** A
+    child's end is `EventChildDone`; `EventDone` always means the parent turn
+    finished. A host that conflates them stops rendering mid-conversation.
 
 ### Permission model
 
@@ -219,11 +229,13 @@ matches it:
 | You changed | Also touch |
 |---|---|
 | A tool (new or edited) | Its one `Scope`; a `Purpose` the model can act on; projected results (no SDK types); registration in its group; tests; `KitSuite` against the assembly; eyeball `relayagent tools -full` |
+| A specialist (new or edited) | Its one gating `Scope` and a `Ceiling` that covers it; a kit that omits every delegation tool; a `Prompt` stable for equal grants; `KitSuite` against the group's tools |
 | A domain (new) | The domain list in §5; a deliberate preset decision (`readEverything()`?); the grant tests |
 | The prompt, a `Purpose`, or a grant | A deterministic test for the behaviour, **then** an eval run and `agenteval compare` against the previous report — including the cache-hit rate |
 | The loop, a stop cause, or a guard | `LoopSuite`; a bespoke test for the new path |
 | An eval scenario (new) | Its reference-solution pair in `evals_test.go` — correct run passes, null run fails |
 | A package or dependency (new) | The layout table (§11) and the dependency list (§13), in this file, in the same change |
+| Anything product-specific | Whether it belongs in `examples/` rather than the core — the core must not acquire a favourite product |
 | A pattern a skill teaches | The skill in `skills/` — stale teaching is worse than none |
 
 ## 8. Runbooks
@@ -277,18 +289,21 @@ the generic conformance suites — run `KitSuite` against any new assembly, and
 
 | Path | Holds |
 |---|---|
-| `*.go` (root) | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, the loop, `Event`, prompt |
-| `llm/`, `llm/anthropicprov/`, `llm/openaiprov/` | provider-neutral inference boundary; Anthropic and OpenAI-compatible implementations |
+| `*.go` (root) | `Tool`, `Scope`, `Grant`, `Kit`, `Guard`, `Session`, `Child`, the loop, `Event`, prompt |
+| `llm/`, `llm/anthropicprov/`, `llm/openaiprov/` | provider-neutral inference boundary, optional deployment-supplied `ModelInfo`, image attachments on user messages; Anthropic and OpenAI-compatible implementations |
 | `workspace/` | the in-memory file store, its tools, and lossless oversized-output spilling |
 | `memory/` | tenant-scoped persistent facts/goals, semantic retrieval, and the OpenAI-compatible embedder |
-| `subagents/` | bounded concurrent child sessions; research grants inherit parent denials and cannot mutate or recurse |
+| `subagents/` | bounded concurrent child sessions; research grants inherit parent denials and cannot mutate or recurse; each child is visible on the parent event stream and individually stoppable |
+| `specialists/` | named sub-agents: one model-facing tool each, hiding a focused prompt and its own kit; child grant is the host ceiling intersected with the parent call, minus `agents` |
 | `playbooks/` | loading `SKILL.md` guides for the **running agent** |
-| `tools/relay`, `tools/docs`, `tools/knowledge`, `tools/web`, `tools/fs` | capability groups — knowledge follows cached host-authorized catalogs; `tools/fs` is a virtual filesystem over an `afero.Fs` the host constructs (in-memory, jailed dir, or read-only) |
+| `tools/knowledge`, `tools/web`, `tools/fs` | product-agnostic capability groups — knowledge follows cached host-authorized catalogs; `tools/fs` is a virtual filesystem over an `afero.Fs` the host constructs (in-memory, jailed dir, or read-only) |
 | `tools/codemode` | one JS program, many tool calls: goja over `Kit.Run`, catalog hidden by grant, `code_docs` for progressive disclosure — see the §2 exception |
-| `cmd/relayagent/` | CLI and reference host |
+| `examples/` | complete agents built on the harness; product knowledge lives here, never in the core |
+| `examples/whr-agent/` | the Webhook Relay agent: `New` is the assembly a backend copies, `relay/` and `docs/` are its two product tool groups, `cli/` is the terminal front end, `sqlite.go` gives it resumable conversations |
+| `cmd/relayagent/` | four lines calling `examples/whr-agent/cli` |
 | `harnesstest/` | generic validation: the scripted provider and the testify conformance suites (`KitSuite`, `LoopSuite`) any host runs against its own assembly |
 | `observe/` | the operational seam: `Metrics` with Prometheus tool/turn/token plus provider latency, TTFT and throughput collectors, and the pluggable `Logger` with slog bridges |
-| `sessionstore/` | gorm-backed conversation persistence: resumable histories, batched inference telemetry, tool-call analytics and transcript-review records |
+| `sessionstore/` | gorm-backed conversation persistence: durable idempotent prompt admission, resumable histories, batched correlated inference/cache telemetry, tool-call analytics and queryable transcript-review findings |
 | `sessionreview/` | offline transcript inspection and optional tool-less model review: evidence-backed findings and inert heuristic candidates |
 | `evalkit/` | the generic eval engine: scenarios, concurrent trials, grading, judge, reports — product-agnostic; environments plug in |
 | `evals/`, `cmd/agenteval/` | the Webhook Relay evalkit environment: fake Relay API, JS sandbox, state checks, scenarios — see `evals/README.md` |
@@ -331,8 +346,9 @@ yaml, testify (tests and the `harnesstest` suites), the Prometheus client
 (`observe/` only), afero (`tools/fs` only — the host-constructed virtual
 filesystem), goja (`evals/` and `tools/codemode` — the fake sandbox must actually run the
 JavaScript the agent writes, because a probing model unmasks a canned one),
-and gorm with its postgres driver (`sessionstore/` and `memory/`; tests use a
-pure-Go sqlite). Adding one needs a reason better than convenience.
+gorm with its postgres driver (`sessionstore/` and `memory/`), and a pure-Go
+sqlite (tests, and `examples/whr-agent` so the CLI has resumable conversations
+without a database to run). Adding one needs a reason better than convenience.
 
 ## 14. Known gaps
 
@@ -344,6 +360,15 @@ Carried deliberately; `PLAN.md` holds the rationale and the phase roadmap.
 - Scopes are argument-blind by design; the `Restrict` guard closes the gap
   opt-in with deny-only argument rules ("may delete buckets, never prod-*").
   Hosts that install no rules keep the old behaviour.
+- Multimodal input is images only, and bytes only. No PDF, audio or video: a
+  media type a provider silently drops would produce an agent answering
+  confidently about something it never received, so the allowlist in
+  `llm.SupportedMediaTypes` is what the providers here can actually send. A
+  URL is refused on purpose — the provider would fetch it from its own network,
+  outside the dialer where the SSRF check lives.
+- `sessionstore` persists attachment bytes with the history, so a turn carrying
+  screenshots writes a large row. That is deliberate: a resumed conversation
+  that silently lost its images is the honesty failure, not the disk.
 
 ## 15. Maintaining this file
 

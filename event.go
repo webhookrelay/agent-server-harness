@@ -42,6 +42,16 @@ const (
 	EventRetry EventType = "retry"
 	// EventError is a failure that ended the turn.
 	EventError EventType = "error"
+	// EventChildStart announces a sub-agent session that has begun inside a
+	// tool call. Child names it, Text carries its assignment, and CallID is the
+	// parent tool call that spawned it — the correlation a host needs to nest
+	// the child under a tool call it has already rendered. The host can stop
+	// this one child with Session.CancelChild without ending the turn.
+	EventChildStart EventType = "child_start"
+	// EventChildDone reports a sub-agent session that ended, with its stop
+	// cause and token totals — including cache reads and writes. A child's end
+	// never arrives as EventDone, which always means the parent turn finished.
+	EventChildDone EventType = "child_done"
 	// EventDone marks the end of a turn; the session stays open for the next.
 	EventDone EventType = "done"
 )
@@ -50,6 +60,12 @@ const (
 type Event struct {
 	Type EventType `json:"type"`
 	At   time.Time `json:"at"`
+	// TurnID correlates every event emitted for one admitted user turn.
+	TurnID string `json:"turn_id,omitempty"`
+	// RequestID identifies the logical provider request; retries share it.
+	RequestID string `json:"request_id,omitempty"`
+	// CallID is the provider's tool-call id for tool events.
+	CallID string `json:"call_id,omitempty"`
 
 	// Text carries prose for EventText, a message for EventError/EventDenied.
 	Text string `json:"text,omitempty"`
@@ -73,6 +89,12 @@ type Event struct {
 	Usage *UsageTotals `json:"usage,omitempty"`
 	// Reason explains an EventDone that was not a clean finish.
 	Reason StopCause `json:"reason,omitempty"`
+
+	// Child is the sub-agent session that produced this event. Any event
+	// carrying it describes work happening inside a tool call, not the parent
+	// turn: a host that ignores the field will attribute a child's tool calls
+	// to its parent. Session.CancelChild takes this value.
+	Child string `json:"child,omitempty"`
 }
 
 // UsageTotals is cumulative spend for a turn.
@@ -87,13 +109,16 @@ type UsageTotals struct {
 	// ModelCalls counts provider attempts, including failed attempts that are
 	// retried. The duration fields are sums so stores can aggregate them without
 	// averaging averages.
-	ModelCalls        int   `json:"model_calls,omitempty"`
-	ModelFailures     int   `json:"model_failures,omitempty"`
-	ModelLatencyMs    int64 `json:"model_latency_ms,omitempty"`
-	TTFTSamples       int   `json:"ttft_samples,omitempty"`
-	TTFTTotalMs       int64 `json:"ttft_total_ms,omitempty"`
-	GenerationMs      int64 `json:"generation_ms,omitempty"`
-	TimedOutputTokens int   `json:"timed_output_tokens,omitempty"`
+	ModelCalls          int     `json:"model_calls,omitempty"`
+	ModelFailures       int     `json:"model_failures,omitempty"`
+	ModelLatencyMs      int64   `json:"model_latency_ms,omitempty"`
+	TTFTSamples         int     `json:"ttft_samples,omitempty"`
+	TTFTTotalMs         int64   `json:"ttft_total_ms,omitempty"`
+	GenerationMs        int64   `json:"generation_ms,omitempty"`
+	TimedOutputTokens   int     `json:"timed_output_tokens,omitempty"`
+	ExpectedCacheTokens int     `json:"expected_cache_tokens,omitempty"`
+	CacheMissTokens     int     `json:"cache_miss_tokens,omitempty"`
+	CacheMissCostUSD    float64 `json:"cache_miss_cost_usd,omitempty"`
 }
 
 // AverageModelLatency is the mean wall-clock duration of one provider attempt.
@@ -135,6 +160,21 @@ type InferenceTrace struct {
 	TTFT       time.Duration
 	HasTTFT    bool
 	Usage      llm.Usage
+	TurnID     string
+	RequestID  string
+	Iteration  int
+	Kind       string
+	// PrefixHash identifies the content-free system-and-tools prefix.
+	PrefixHash string
+	// Cache attribution compares this successful request with the previous
+	// successful request for the same provider and prefix.
+	ExpectedCacheTokens int
+	CacheMissTokens     int
+	CacheMissReason     string
+	IdleSincePrevious   time.Duration
+	PrefixChanged       bool
+	ProviderChanged     bool
+	CacheMissCostUSD    float64
 }
 
 // GenerationDuration is time after the first token until the response ended.

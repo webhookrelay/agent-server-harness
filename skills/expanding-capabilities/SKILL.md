@@ -68,7 +68,7 @@ you, at review time.
 
 ## Adding a tool-group package
 
-Follow the layout of `tools/docs` — it is the smallest complete example.
+Follow the layout of `examples/whr-agent/docs` — it is the smallest complete example.
 
 ```
 tools/yourthing/

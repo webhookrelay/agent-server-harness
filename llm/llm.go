@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -28,10 +30,89 @@ type Message struct {
 	Text        string
 	ToolCalls   []ToolCall
 	ToolResults []ToolResult
+	// Attachments is non-text content on a user message — a screenshot of a
+	// failing delivery, a diagram of the routing the customer wants. Only user
+	// messages carry them; a provider that is handed one on an assistant
+	// message rejects the request rather than silently dropping it.
+	Attachments []Attachment
 	// Opaque carries provider-specific blocks (Anthropic thinking blocks, for
 	// example) that must be echoed back verbatim on the next request. The loop
 	// treats it as a black box.
 	Opaque any
+}
+
+// Attachment is one piece of non-text content the host attached to a user
+// message.
+//
+// It carries bytes, never a URL, and that is a security decision rather than a
+// simplification: a URL would be fetched by the model provider, from its
+// network, outside the harness's dialer and therefore outside the SSRF check
+// that dialer exists to enforce. A host that has a URL fetches it through its
+// own guarded path and attaches what came back.
+type Attachment struct {
+	// MediaType is an IANA type from the supported set — see Attachment.Validate.
+	MediaType string
+	// Data is the raw bytes. Providers base64 them for the wire; nothing above
+	// the provider boundary should be holding an encoded string.
+	Data []byte
+	// Name is an optional label shown to a host and sent to no provider. It
+	// exists so a client can render "invoice.png" next to the thumbnail.
+	Name string
+}
+
+// Attachment limits. Images are expensive in tokens — roughly 1.5k each at
+// full size — so the count cap is about the model's attention and the host's
+// bill as much as it is about transport.
+const (
+	MaxAttachmentBytes = 5 << 20
+	MaxAttachments     = 8
+)
+
+// SupportedMediaTypes is what a provider in this repository can actually put on
+// the wire. The list is an allowlist rather than a pass-through because a media
+// type a provider does not understand is dropped silently, and an agent that
+// answers confidently about an image it never received is exactly the failure
+// the harness exists to prevent.
+var SupportedMediaTypes = []string{
+	"image/jpeg", "image/png", "image/gif", "image/webp",
+}
+
+// ErrAttachmentRole reports an attachment on a message that cannot carry one.
+var ErrAttachmentRole = errors.New("llm: only user messages may carry attachments")
+
+// Validate reports whether this attachment can be sent as-is.
+func (a Attachment) Validate() error {
+	if len(a.Data) == 0 {
+		return fmt.Errorf("llm: attachment %q is empty", a.Name)
+	}
+	if len(a.Data) > MaxAttachmentBytes {
+		return fmt.Errorf("llm: attachment %q is %d bytes; the maximum is %d",
+			a.Name, len(a.Data), MaxAttachmentBytes)
+	}
+	if !slices.Contains(SupportedMediaTypes, a.MediaType) {
+		return fmt.Errorf("llm: attachment %q has media type %q; supported types are %s",
+			a.Name, a.MediaType, strings.Join(SupportedMediaTypes, ", "))
+	}
+	return nil
+}
+
+// ValidateAttachments checks a whole set bound for one message.
+func ValidateAttachments(role Role, attachments []Attachment) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	if role != RoleUser {
+		return ErrAttachmentRole
+	}
+	if len(attachments) > MaxAttachments {
+		return fmt.Errorf("llm: %d attachments; the maximum is %d", len(attachments), MaxAttachments)
+	}
+	for _, a := range attachments {
+		if err := a.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ToolCall is a request from the model to run a tool.
@@ -122,6 +203,42 @@ type Provider interface {
 	Name() string
 	// Infer runs one turn to completion.
 	Infer(ctx context.Context, req Request) (*Response, error)
+}
+
+// ModelInfo is the small, stable part of a model catalog the loop can act on.
+// Values are host/provider supplied rather than guessed from a model name;
+// compatible endpoints routinely reuse names for deployments with different
+// limits. Zero means unknown and leaves the existing host configuration alone.
+type ModelInfo struct {
+	ContextTokens     int
+	MaxOutputTokens   int
+	SupportsTools     bool
+	SupportsReasoning bool
+	Pricing           *Pricing
+}
+
+// Pricing is optional USD pricing per million tokens. It is used only for
+// telemetry estimates; absence never changes inference behaviour.
+type Pricing struct {
+	InputPerMillion      float64
+	OutputPerMillion     float64
+	CacheReadPerMillion  float64
+	CacheWritePerMillion float64
+}
+
+// ModelInformer is an optional provider capability. The core Provider remains
+// deliberately small so existing provider implementations keep working.
+type ModelInformer interface {
+	ModelInfo() ModelInfo
+}
+
+// Info returns provider-supplied model metadata, or zero values when the
+// provider does not advertise it.
+func Info(provider Provider) ModelInfo {
+	if informer, ok := provider.(ModelInformer); ok {
+		return informer.ModelInfo()
+	}
+	return ModelInfo{}
 }
 
 // Streamer is an optional Provider capability: deliver text as it generates,

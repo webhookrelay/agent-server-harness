@@ -3,6 +3,8 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	webhookrelay "github.com/webhookrelay/webhookrelay-go"
@@ -135,4 +137,115 @@ func deliveryLog(api *webhookrelay.API) harness.Tool {
 			return out.As("%d of %d deliveries", len(shapes), resp.Total), nil
 		},
 	}
+}
+
+// maxDetailBody bounds one body in the single-delivery view. It is larger than
+// maxLogBody because this tool returns exactly one record and the reason to
+// reach for it is that the list's clipping hid the part that mattered.
+const maxDetailBody = 16000
+
+type deliveryDetailShape struct {
+	ID         string `json:"id"`
+	At         string `json:"at"`
+	Status     string `json:"status"`
+	StatusCode int    `json:"status_code,omitempty"`
+	BucketID   string `json:"bucket_id,omitempty"`
+	InputID    string `json:"input_id,omitempty"`
+	OutputID   string `json:"output_id,omitempty"`
+	Internal   bool   `json:"internal,omitempty"`
+	Ephemeral  bool   `json:"ephemeral,omitempty"`
+	Retries    int    `json:"retries,omitempty"`
+	DurationMs uint64 `json:"duration_ms,omitempty"`
+	SenderIP   string `json:"sender_ip,omitempty"`
+
+	Method   string            `json:"method,omitempty"`
+	Path     string            `json:"path,omitempty"`
+	RawQuery string            `json:"raw_query,omitempty"`
+	Headers  map[string]string `json:"request_headers,omitempty"`
+	Body     string            `json:"request_body,omitempty"`
+
+	ResponseHeaders map[string]string `json:"response_headers,omitempty"`
+	ResponseBody    string            `json:"response_body,omitempty"`
+}
+
+func deliveryDetail(api *webhookrelay.API) harness.Tool {
+	return harness.Tool{
+		Name: "relay_delivery",
+		Purpose: "Read one delivery in full, by ID, including the request and response " +
+			"headers that relay_delivery_log leaves out and a much larger slice of both " +
+			"bodies. Reach for this once relay_delivery_log has told you which delivery " +
+			"is interesting. It is the only way to see what a transformation function " +
+			"actually produced in production — the stored request is the forwarded one, " +
+			"after any function on the input ran — and the only way to diagnose a " +
+			"signature or content-type failure, because those live in the headers. If " +
+			"the bucket is ephemeral the body, query and headers were never stored, and " +
+			"their absence here is not evidence about the request.",
+		Params: harness.Object(
+			harness.Text("id", "The delivery ID, from relay_delivery_log.").Required(),
+		),
+		Needs: see(harness.DomainLogs),
+		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
+			a, err := harness.Decode[struct {
+				ID string `json:"id"`
+			}](args)
+			if err != nil {
+				return harness.Problem("%v", err), nil
+			}
+			if a.ID == "" {
+				return harness.Problem(
+					"id is required — call relay_delivery_log first and take an id from it"), nil
+			}
+			log, err := api.WithContext(ctx).GetWebhookLog(a.ID)
+			if err != nil {
+				return failed("read delivery "+a.ID, err), nil
+			}
+
+			shape := deliveryDetailShape{
+				ID: log.ID, At: log.CreatedAt.UTC().Format(time.RFC3339),
+				Status: string(log.Status), StatusCode: log.StatusCode,
+				BucketID: log.BucketID, InputID: log.InputID, OutputID: log.OutputID,
+				Internal: log.Internal, Ephemeral: log.Ephemeral,
+				Retries: log.Retries, DurationMs: log.DurationMs, SenderIP: log.IPAddress,
+				Method: log.Method, Path: log.ExtraPath, RawQuery: log.RawQuery,
+				Headers:         logHeaders(log.Headers),
+				Body:            clip(log.Body, maxDetailBody),
+				ResponseHeaders: logHeaders(log.ResponseHeaders),
+				ResponseBody:    clip(string(log.ResponseBody), maxDetailBody),
+			}
+
+			out := harness.Data(shape)
+			// Headers are attacker-controlled too, and this is the tool that
+			// finally shows them, so the warning has to travel with them.
+			out.Body = untrustedTraffic + out.Body
+			return out.As("delivery %s (%s)", log.ID, log.Status), nil
+		},
+	}
+}
+
+// logHeaders flattens the SDK's loosely-typed header map. The wire form is a
+// name to list-of-values object, but a single string appears too, and a header
+// silently dropped because its Go type was unexpected is exactly the evidence
+// a signature investigation needs.
+func logHeaders(h webhookrelay.Headers) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for name, raw := range h {
+		switch v := raw.(type) {
+		case string:
+			out[name] = v
+		case []string:
+			out[name] = strings.Join(v, ", ")
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				parts = append(parts, fmt.Sprint(item))
+			}
+			out[name] = strings.Join(parts, ", ")
+		default:
+			out[name] = fmt.Sprint(raw)
+		}
+	}
+	return out
 }

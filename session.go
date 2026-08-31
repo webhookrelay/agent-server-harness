@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/webhookrelay/agent-server-harness/llm"
@@ -116,15 +117,68 @@ type Setup struct {
 	// after losing the durable record could repeat a live mutation after a
 	// process restart.
 	OnCheckpoint func(ctx context.Context, history []llm.Message) error
+	// Admissions makes prompt acceptance durable before Send/Submit returns.
+	// The store is session-bound by the host, so no tenant/account id comes
+	// from a caller or model. Nil preserves the in-memory queue.
+	Admissions PromptAdmissions
+}
+
+// Prompt is one idempotently admitted user request. Hosts should pass their
+// HTTP/job request id to Submit; Send generates an id for interactive callers.
+type Prompt struct {
+	ID   string
+	Text string
+	// Attachments is non-text content the human sent with this message —
+	// screenshots and diagrams. The host supplies bytes it already holds; see
+	// llm.Attachment for why a URL is not accepted. Text is still required:
+	// an image with no instruction is a question the agent has to guess at.
+	Attachments []llm.Attachment
+}
+
+// AdmittedPrompt is returned during recovery. Resume means the process died
+// after the turn started, so the loop continues from checkpointed history
+// instead of appending the original user text a second time.
+type AdmittedPrompt struct {
+	Prompt
+	Resume bool
+}
+
+type AdmissionState string
+
+const (
+	AdmissionAccepted AdmissionState = "accepted"
+	AdmissionRunning  AdmissionState = "running"
+	AdmissionSettled  AdmissionState = "settled"
+)
+
+// AdmissionReceipt tells a caller whether this submission created work or
+// matched an existing idempotency key.
+type AdmissionReceipt struct {
+	ID    string
+	State AdmissionState
+	New   bool
+}
+
+// PromptAdmissions is a host-constructed, session-bound durable inbox.
+// Implementations must make Admit idempotent by Prompt.ID and reject reuse
+// with different text.
+type PromptAdmissions interface {
+	Admit(context.Context, Prompt) (AdmissionReceipt, error)
+	Recover(context.Context) ([]AdmittedPrompt, error)
+	Start(context.Context, string) error
+	Settle(context.Context, string, StopCause) error
 }
 
 var (
-	ErrNoProvider   = errors.New("harness: Setup.Provider is required")
-	ErrNoKit        = errors.New("harness: Setup.Kit is required")
-	ErrNoPrompt     = errors.New("harness: Setup.Prompt is required")
-	ErrSessionEnd   = errors.New("harness: session closed")
-	ErrNoActiveTurn = errors.New("harness: no turn is active")
-	ErrEmptySteer   = errors.New("harness: steering instruction is empty")
+	ErrNoProvider    = errors.New("harness: Setup.Provider is required")
+	ErrNoKit         = errors.New("harness: Setup.Kit is required")
+	ErrNoPrompt      = errors.New("harness: Setup.Prompt is required")
+	ErrSessionEnd    = errors.New("harness: session closed")
+	ErrNoActiveTurn  = errors.New("harness: no turn is active")
+	ErrEmptySteer    = errors.New("harness: steering instruction is empty")
+	ErrEmptyPromptID = errors.New("harness: prompt id is empty")
+	ErrEmptyMessage  = errors.New("harness: prompt text is empty")
+	ErrResumeHistory = errors.New("harness: a running admitted prompt requires resumed history")
 )
 
 // Session is one conversation, running as a goroutine in the host process.
@@ -138,7 +192,7 @@ type Session struct {
 	budget Budget
 	log    *slog.Logger
 
-	in     chan string
+	in     chan AdmittedPrompt
 	out    chan Event
 	widen  chan Scope
 	closed sync.Once
@@ -158,6 +212,25 @@ type Session struct {
 	// inference's usage — the freshest measure of how full the context is.
 	turnStart int
 	lastUsage llm.Usage
+
+	requestSeq       int64
+	currentTurnID    string
+	currentIteration int
+	currentRequestID string
+	lastInferenceAt  time.Time
+	lastProvider     string
+	lastPrefix       string
+	cacheBaselines   map[string]cacheBaseline
+	sendSeq          atomic.Uint64
+
+	// children tracks sub-agent sessions running inside the current tool call.
+	// It is session-scoped so a child id is only ever meaningful to the client
+	// watching this conversation.
+	children *childRegistry
+}
+
+type cacheBaseline struct {
+	tokens int
 }
 
 // NewSession starts a session goroutine. The caller must Close it.
@@ -179,22 +252,57 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 	if setup.SessionID == "" {
 		setup.SessionID = fmt.Sprintf("ses-%d", time.Now().UnixNano())
 	}
+	info := llm.Info(setup.Provider)
+	if info.ContextTokens > 0 {
+		if setup.Compact == nil {
+			setup.Compact = &CompactPolicy{ContextTokens: info.ContextTokens}
+		} else if setup.Compact.ContextTokens == 0 {
+			copy := *setup.Compact
+			copy.ContextTokens = info.ContextTokens
+			setup.Compact = &copy
+		}
+	}
+
+	var recovered []AdmittedPrompt
+	if setup.Admissions != nil {
+		var err error
+		recovered, err = setup.Admissions.Recover(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("harness: recovering admitted prompts: %w", err)
+		}
+		for _, prompt := range recovered {
+			if prompt.Resume && len(setup.History) == 0 {
+				return nil, ErrResumeHistory
+			}
+		}
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	queueSize := max(16, len(recovered))
+	resolvedBudget := budget.withDefaults()
+	if info.MaxOutputTokens > 0 && resolvedBudget.MaxOutputTokens > info.MaxOutputTokens {
+		resolvedBudget.MaxOutputTokens = info.MaxOutputTokens
+	}
 	s := &Session{
 		ctx:    ctx,
 		cancel: cancel,
 		setup:  setup,
-		budget: budget.withDefaults(),
+		budget: resolvedBudget,
 		grant:  setup.Grant,
 		log: setup.Logger.With("session_id", setup.SessionID,
 			"grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
-		in:    make(chan string, 16),
-		out:   make(chan Event, 32),
-		widen: make(chan Scope, 4),
+		in:             make(chan AdmittedPrompt, queueSize),
+		out:            make(chan Event, 32),
+		widen:          make(chan Scope, 4),
+		cacheBaselines: make(map[string]cacheBaseline),
+		children:       newChildRegistry(),
 		// The seed is copied so a caller reusing its slice cannot mutate a
 		// running conversation.
 		history: append([]llm.Message(nil), setup.History...),
+	}
+	for _, prompt := range recovered {
+		s.in <- prompt
+		s.queued++
 	}
 	go s.run()
 	return s, nil
@@ -228,18 +336,54 @@ func (s *Session) Grant() Grant { return s.grant }
 
 // Send queues a user message. A small bounded queue lets a UI submit a follow-up
 // while the current turn is wrapping up; it blocks only when that queue is full.
-func (s *Session) Send(text string) error {
+func (s *Session) Send(text string) error { return s.SendWith(text) }
+
+// SendWith queues a user message carrying attachments. It is Send for a client
+// that lets someone paste a screenshot; Submit is the durable equivalent for a
+// host that has its own request id.
+func (s *Session) SendWith(text string, attachments ...llm.Attachment) error {
+	id := fmt.Sprintf("%s/prompt-%d-%d", s.setup.SessionID, time.Now().UnixNano(), s.sendSeq.Add(1))
+	_, err := s.Submit(Prompt{ID: id, Text: text, Attachments: attachments})
+	return err
+}
+
+// Submit durably admits an idempotent prompt before queueing it. Reusing an
+// id with the same text returns the existing state and does not queue a second
+// turn; reusing it with different text is a storage error.
+func (s *Session) Submit(prompt Prompt) (AdmissionReceipt, error) {
+	if strings.TrimSpace(prompt.ID) == "" {
+		return AdmissionReceipt{}, ErrEmptyPromptID
+	}
+	if strings.TrimSpace(prompt.Text) == "" {
+		return AdmissionReceipt{}, ErrEmptyMessage
+	}
+	// Rejected here rather than at inference: a prompt that cannot be sent must
+	// not be durably admitted, or recovery replays it into the same failure.
+	if err := llm.ValidateAttachments(llm.RoleUser, prompt.Attachments); err != nil {
+		return AdmissionReceipt{}, err
+	}
+	receipt := AdmissionReceipt{ID: prompt.ID, State: AdmissionAccepted, New: true}
+	if s.setup.Admissions != nil {
+		var err error
+		receipt, err = s.setup.Admissions.Admit(context.WithoutCancel(s.ctx), prompt)
+		if err != nil {
+			return AdmissionReceipt{}, err
+		}
+		if !receipt.New {
+			return receipt, nil
+		}
+	}
 	s.activeMu.Lock()
 	s.queued++
 	s.activeMu.Unlock()
 	select {
-	case s.in <- text:
-		return nil
+	case s.in <- AdmittedPrompt{Prompt: prompt}:
+		return receipt, nil
 	case <-s.ctx.Done():
 		s.activeMu.Lock()
 		s.queued--
 		s.activeMu.Unlock()
-		return ErrSessionEnd
+		return AdmissionReceipt{}, ErrSessionEnd
 	}
 }
 
@@ -261,6 +405,22 @@ func (s *Session) CancelTurn() error {
 	cancel()
 	return nil
 }
+
+// Children lists the sub-agent sessions running inside the current tool call.
+// It is the snapshot a client renders, and safe to call from any goroutine
+// while the turn is running — which is the only time it is non-empty.
+func (s *Session) Children() []ChildStatus { return s.children.statuses() }
+
+// CancelChild stops one sub-agent without ending the parent turn. This is the
+// per-child kill switch a client wires to a stop button next to each child it
+// is rendering; CancelTurn remains the way to stop everything at once.
+//
+// The stop is graceful and asynchronous. The child is asked to unwind, keeps
+// the work it already finished, and returns a partial report that names itself
+// as user-stopped, so the parent agent can decide whether to continue with the
+// remaining evidence or come back to the user. Returning nil means the request
+// was delivered, not that the child has finished.
+func (s *Session) CancelChild(id string) error { return s.children.cancel(id) }
 
 // Steer interrupts the active turn, if any, and queues the human's replacement
 // instruction as the next turn. It is the atomic form of CancelTurn followed
@@ -309,12 +469,12 @@ func (s *Session) run() {
 		case scope := <-s.widen:
 			s.grant = s.grant.Plus(scope)
 			s.log.Info("grant widened", "scope", scope.String(), "grant", s.grant.String())
-		case text, ok := <-s.in:
+		case prompt, ok := <-s.in:
 			if !ok {
 				return
 			}
 			s.drain()
-			s.turn(text)
+			s.turn(prompt)
 		}
 	}
 }
@@ -334,7 +494,26 @@ func (s *Session) drain() {
 }
 
 // turn drives one user message to completion.
-func (s *Session) turn(text string) {
+func (s *Session) turn(admitted AdmittedPrompt) {
+	s.currentTurnID = admitted.ID
+	s.currentIteration = 0
+	s.currentRequestID = ""
+	defer func() {
+		s.currentTurnID = ""
+		s.currentIteration = 0
+		s.currentRequestID = ""
+	}()
+	if s.setup.Admissions != nil {
+		if err := s.setup.Admissions.Start(context.WithoutCancel(s.ctx), admitted.ID); err != nil {
+			s.activeMu.Lock()
+			s.queued--
+			s.activeMu.Unlock()
+			s.persistenceError(err)
+			totals := UsageTotals{}
+			s.emit(Event{Type: EventDone, Reason: StopCauseStoreFail, Usage: &totals})
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.budget.TurnTimeout)
 	s.activeMu.Lock()
 	s.queued--
@@ -346,13 +525,23 @@ func (s *Session) turn(text string) {
 	s.activeMu.Unlock()
 	defer func() {
 		cancel()
+		// The registry is empty between turns. Releasing without marking a child
+		// stopping keeps the distinction the agent reads: the turn ended, the
+		// user did not single this assignment out.
+		s.children.releaseAll()
 		s.activeMu.Lock()
 		s.activeCancel = nil
 		s.activeMu.Unlock()
 	}()
 
 	s.turnStart = len(s.history)
-	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: text})
+	if admitted.Resume {
+		s.turnStart = lastUserMessage(s.history)
+	} else {
+		s.history = append(s.history, llm.Message{
+			Role: llm.RoleUser, Text: admitted.Text, Attachments: admitted.Attachments,
+		})
+	}
 	s.repeats = repeatTracker{}
 
 	totals := UsageTotals{}
@@ -382,7 +571,22 @@ func (s *Session) turn(text string) {
 	if s.setup.OnTurn != nil {
 		s.setup.OnTurn(append([]llm.Message(nil), s.history...), cause, totals)
 	}
+	if s.setup.Admissions != nil {
+		if err := s.setup.Admissions.Settle(context.WithoutCancel(s.ctx), admitted.ID, cause); err != nil {
+			s.persistenceError(err)
+			cause = StopCauseStoreFail
+		}
+	}
 	s.emit(Event{Type: EventDone, Reason: cause, Usage: &totals})
+}
+
+func lastUserMessage(history []llm.Message) int {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == llm.RoleUser && history[i].Text != "" {
+			return i
+		}
+	}
+	return 0
 }
 
 // stepLimitNotice is what the model reads on its final budgeted step. Tools
@@ -400,6 +604,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 	recoveredOverflow := false
 
 	for iteration := 1; ; iteration++ {
+		s.currentIteration = iteration
 		if iteration > s.budget.MaxIterations {
 			s.log.Warn("iteration budget exhausted", "max", s.budget.MaxIterations)
 			return StopCauseMaxIter, false
@@ -429,7 +634,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			Messages:  s.history,
 			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
-		}, func(delta string) {
+		}, "agent", func(delta string) {
 			s.emit(Event{Type: EventTextDelta, Text: delta, Iteration: iteration})
 		}, totals)
 		if err != nil {
@@ -550,6 +755,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 
 		s.emit(Event{
 			Type: EventToolCall, Tool: call.Name, Input: call.Input, Iteration: iteration,
+			CallID: call.ID,
 		})
 
 		// The doom-loop check bypasses the kit deliberately: the call is not
@@ -564,7 +770,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 			s.log.Warn("doom loop interrupted", "tool", call.Name, "repeats", s.repeats.count)
 			s.emit(Event{
 				Type: EventToolResult, Tool: call.Name, Summary: out.summary(),
-				IsError: true, Iteration: iteration,
+				IsError: true, Iteration: iteration, CallID: call.ID,
 			})
 			results = append(results, llm.ToolResult{
 				CallID: call.ID, Content: out.Body, IsError: true,
@@ -577,13 +783,18 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 			continue
 		}
 
-		out := s.setup.Kit.Run(ctx, Call{
+		callCtx := withChildHost(ctx, &childHost{
+			registry: s.children, emit: s.emit, tool: call.Name,
+			callID: call.ID, turnID: s.currentTurnID, iteration: iteration,
+		})
+		out := s.setup.Kit.Run(callCtx, Call{
 			Tool: call.Name, Args: call.Input, Grant: s.grant,
+			CallID: call.ID, TurnID: s.currentTurnID, RequestID: s.currentRequestID, Iteration: iteration,
 		})
 
 		ev := Event{
 			Type: EventToolResult, Tool: call.Name, Summary: out.summary(),
-			IsError: out.Failed, Iteration: iteration,
+			IsError: out.Failed, Iteration: iteration, CallID: call.ID,
 		}
 		if out.Refused {
 			// A refusal is not a tool error. The host needs to distinguish them
@@ -662,7 +873,7 @@ const maxRetryDelay = 30 * time.Second
 // infer calls the provider without streaming — the compaction summarizer's
 // path, and any other internal call whose text nobody watches live.
 func (s *Session) infer(ctx context.Context, req llm.Request, totals *UsageTotals) (*llm.Response, error) {
-	return s.inferWith(ctx, req, nil, totals)
+	return s.inferWith(ctx, req, "compaction", nil, totals)
 }
 
 // inferWith calls the provider, retrying failures the provider marked
@@ -670,10 +881,13 @@ func (s *Session) infer(ctx context.Context, req llm.Request, totals *UsageTotal
 // every retry is an event: a host showing a spinner needs to know the turn is
 // waiting on the provider, not stuck. When the provider can stream and a
 // delta consumer is given, text arrives as it generates.
-func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(string), totals *UsageTotals) (*llm.Response, error) {
+func (s *Session) inferWith(ctx context.Context, req llm.Request, kind string, onDelta func(string), totals *UsageTotals) (*llm.Response, error) {
 	if req.CacheKey == "" {
 		req.CacheKey = promptCacheKey(req.System, req.Tools)
 	}
+	s.requestSeq++
+	requestID := fmt.Sprintf("%s/request-%d", s.currentTurnID, s.requestSeq)
+	s.currentRequestID = requestID
 	streamer, canStream := s.setup.Provider.(llm.Streamer)
 	var lastErr error
 	for attempt := 0; attempt <= s.setup.Retries; attempt++ {
@@ -683,7 +897,7 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 				delay = min(after, maxRetryDelay)
 			}
 			s.log.Warn("retrying inference", "attempt", attempt, "delay", delay, "err", lastErr)
-			s.emit(Event{Type: EventRetry, Attempt: attempt, Text: lastErr.Error()})
+			s.emit(Event{Type: EventRetry, Attempt: attempt, Text: lastErr.Error(), RequestID: requestID})
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
@@ -701,6 +915,8 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 		trace := InferenceTrace{
 			At: started.UTC(), Provider: s.setup.Provider.Name(), Attempt: attempt + 1,
 			Failed: err != nil, Latency: time.Since(started),
+			TurnID: s.currentTurnID, RequestID: requestID,
+			Iteration: s.currentIteration, Kind: kind, PrefixHash: req.CacheKey,
 		}
 		if resp != nil {
 			trace.StopReason = resp.StopReason
@@ -711,6 +927,7 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 				trace.TTFT = trace.Latency
 			}
 		}
+		s.attributeCache(&trace)
 		s.recordInference(trace, totals)
 		if err == nil {
 			return resp, nil
@@ -721,6 +938,55 @@ func (s *Session) inferWith(ctx context.Context, req llm.Request, onDelta func(s
 		}
 	}
 	return nil, fmt.Errorf("inference failed after %d attempts: %w", s.setup.Retries+1, lastErr)
+}
+
+const cacheAttributionNoise = 1024
+
+func (s *Session) attributeCache(trace *InferenceTrace) {
+	if trace.Failed {
+		return
+	}
+	if !s.lastInferenceAt.IsZero() {
+		trace.IdleSincePrevious = trace.At.Sub(s.lastInferenceAt)
+	}
+	trace.ProviderChanged = s.lastProvider != "" && s.lastProvider != trace.Provider
+	trace.PrefixChanged = s.lastPrefix != "" && s.lastPrefix != trace.PrefixHash
+
+	key := trace.Provider + "\x00" + trace.PrefixHash
+	current := contextEstimate(trace.Usage)
+	previous, found := s.cacheBaselines[key]
+	switch {
+	case !found && len(s.cacheBaselines) == 0:
+		trace.CacheMissReason = "cold_start"
+	case !found:
+		trace.CacheMissReason = "new_prefix"
+	default:
+		trace.ExpectedCacheTokens = min(previous.tokens, current)
+		read := min(trace.Usage.CacheRead, trace.ExpectedCacheTokens)
+		trace.CacheMissTokens = max(0, trace.ExpectedCacheTokens-read)
+		if trace.CacheMissTokens <= cacheAttributionNoise {
+			trace.CacheMissReason = "cache_hit"
+		} else {
+			trace.CacheMissReason = "cache_miss"
+		}
+		trace.CacheMissCostUSD = estimatedCacheMissCost(trace.CacheMissTokens, trace.Usage, llm.Info(s.setup.Provider).Pricing)
+	}
+	s.cacheBaselines[key] = cacheBaseline{tokens: current}
+	s.lastInferenceAt = trace.At
+	s.lastProvider = trace.Provider
+	s.lastPrefix = trace.PrefixHash
+}
+
+func estimatedCacheMissCost(tokens int, usage llm.Usage, pricing *llm.Pricing) float64 {
+	if tokens <= 0 || pricing == nil {
+		return 0
+	}
+	paid := pricing.InputPerMillion
+	if usage.CacheWrite > 0 && pricing.CacheWritePerMillion > 0 {
+		paid = pricing.CacheWritePerMillion
+	}
+	delta := max(0.0, paid-pricing.CacheReadPerMillion)
+	return float64(tokens) * delta / 1_000_000
 }
 
 // promptCacheKey groups requests by the exact stable prefix the harness owns:
@@ -756,6 +1022,9 @@ func (s *Session) recordInference(trace InferenceTrace, totals *UsageTotals) {
 			totals.GenerationMs += trace.GenerationDuration().Milliseconds()
 			totals.TimedOutputTokens += trace.Usage.OutputTokens
 		}
+		totals.ExpectedCacheTokens += trace.ExpectedCacheTokens
+		totals.CacheMissTokens += trace.CacheMissTokens
+		totals.CacheMissCostUSD += trace.CacheMissCostUSD
 	}
 	if s.setup.OnInference != nil {
 		s.setup.OnInference(trace)
@@ -785,6 +1054,17 @@ func (s *Session) classifyLoopError(ctx context.Context, err error) StopCause {
 // vanished consumer must not wedge the session goroutine.
 func (s *Session) emit(ev Event) {
 	ev.At = time.Now().UTC()
+	// A child event is emitted from the child's own goroutine while the session
+	// goroutine is blocked inside Kit.Run, so it must not read session state.
+	// Child.Report has already filled its correlation fields by value.
+	if ev.Child == "" {
+		if ev.TurnID == "" {
+			ev.TurnID = s.currentTurnID
+		}
+		if ev.RequestID == "" && ev.Iteration > 0 {
+			ev.RequestID = s.currentRequestID
+		}
+	}
 	select {
 	case s.out <- ev:
 	case <-s.ctx.Done():

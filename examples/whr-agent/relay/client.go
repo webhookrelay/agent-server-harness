@@ -46,13 +46,18 @@ func Tools(api *webhookrelay.API, opts Options) []harness.Tool {
 		createFunction(api),
 		updateFunction(api),
 		invokeFunction(api),
+		listFunctionConfig(api),
+		setFunctionConfig(api),
 		listSchedules(api),
 		createSchedule(api),
 		updateSchedule(api),
 		deliveryLog(api),
+		deliveryDetail(api),
 	}
 	if opts.Destructive {
-		tools = append(tools, deleteBucket(api), deleteOutput(api), deleteFunction(api))
+		tools = append(tools,
+			deleteBucket(api), deleteOutput(api), deleteFunction(api),
+			deleteFunctionConfig(api))
 	}
 	return tools
 }

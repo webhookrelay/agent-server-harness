@@ -27,6 +27,7 @@ type fakeProvider struct {
 	// seen records the request of every call, so a test can assert on what the
 	// loop actually sent back.
 	seen []llm.Request
+	info llm.ModelInfo
 }
 
 type timedStreamer struct{}
@@ -48,6 +49,8 @@ func (*timedStreamer) InferStream(_ context.Context, _ llm.Request, onDelta func
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
+
+func (f *fakeProvider) ModelInfo() llm.ModelInfo { return f.info }
 
 func (f *fakeProvider) Infer(_ context.Context, req llm.Request) (*llm.Response, error) {
 	f.mu.Lock()
@@ -524,6 +527,82 @@ func TestInferenceTelemetryReachesTheHostAndTurnTotals(t *testing.T) {
 	}
 }
 
+func TestInferenceCorrelationAndCacheMissAttribution(t *testing.T) {
+	first := toolTurn("call-1", "reader", `{}`)
+	first.Usage = llm.Usage{InputTokens: 5_000, OutputTokens: 20}
+	second := textTurn("done")
+	second.Usage = llm.Usage{InputTokens: 5_200, OutputTokens: 20, CacheRead: 1_000}
+	prov := &fakeProvider{
+		turns: []*llm.Response{first, second},
+		info: llm.ModelInfo{Pricing: &llm.Pricing{
+			InputPerMillion: 3, CacheReadPerMillion: 0.3,
+		}},
+	}
+	var traces []InferenceTrace
+	var toolTrace Trace
+	kit := mustKit(t, reader).Guarded(Record(func(_ context.Context, trace Trace) { toolTrace = trace }))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := NewSession(ctx, Setup{
+		SessionID: "correlation", Provider: prov, Kit: kit, Grant: Advisor,
+		Prompt: "test", Logger: quietLogger(),
+		OnInference: func(trace InferenceTrace) { traces = append(traces, trace) },
+	}, DefaultBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	receipt, err := sess.Submit(Prompt{ID: "request-42", Text: "look it up"})
+	if err != nil || !receipt.New {
+		t.Fatalf("submit: %+v, %v", receipt, err)
+	}
+	var done Event
+	for ev := range sess.Events() {
+		if ev.Type == EventDone {
+			done = ev
+			break
+		}
+	}
+
+	if len(traces) != 2 {
+		t.Fatalf("expected two traces, got %d", len(traces))
+	}
+	if traces[0].TurnID != "request-42" || traces[1].TurnID != "request-42" {
+		t.Fatalf("provider attempts lost turn correlation: %+v", traces)
+	}
+	if traces[0].RequestID == "" || traces[0].RequestID == traces[1].RequestID {
+		t.Fatalf("logical provider requests are not distinct: %+v", traces)
+	}
+	if toolTrace.TurnID != "request-42" || toolTrace.CallID != "call-1" || toolTrace.Iteration != 1 || toolTrace.RequestID != traces[0].RequestID {
+		t.Fatalf("tool trace lost correlation: %+v", toolTrace)
+	}
+	miss := traces[1]
+	if miss.PrefixHash == "" || miss.ExpectedCacheTokens != 5_000 || miss.CacheMissTokens != 4_000 || miss.CacheMissReason != "cache_miss" {
+		t.Fatalf("cache miss was not attributed: %+v", miss)
+	}
+	if miss.CacheMissCostUSD <= 0 || done.Usage.CacheMissTokens != 4_000 {
+		t.Fatalf("cache miss cost/totals were not accumulated: trace=%+v totals=%+v", miss, done.Usage)
+	}
+}
+
+func TestProviderModelInfoSuppliesCompactionWindow(t *testing.T) {
+	prov := &fakeProvider{info: llm.ModelInfo{ContextTokens: 123_456, MaxOutputTokens: 8_000}}
+	sess, err := NewSession(t.Context(), Setup{
+		Provider: prov, Kit: mustKit(t), Prompt: "test", Logger: quietLogger(),
+	}, DefaultBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if sess.setup.Compact == nil || sess.setup.Compact.ContextTokens != 123_456 {
+		t.Fatalf("provider context window did not configure compaction: %+v", sess.setup.Compact)
+	}
+	if sess.budget.MaxOutputTokens != 8_000 {
+		t.Fatalf("provider output limit did not cap the session budget: %+v", sess.budget)
+	}
+}
+
 func TestUsageTotalsDeriveLatencyAndThroughput(t *testing.T) {
 	u := UsageTotals{
 		ModelCalls: 2, ModelLatencyMs: 3000,
@@ -721,4 +800,51 @@ func TestStreamingDeltasPrecedeTheFullText(t *testing.T) {
 	if !sawFull {
 		t.Fatal("the complete EventText was dropped; non-streaming hosts would go blind")
 	}
+}
+
+func TestSendWithCarriesAttachmentsIntoTheRequestAndHistory(t *testing.T) {
+	prov := &fakeProvider{turns: []*llm.Response{textTurn("that is a 502 from your origin")}}
+	sess, err := NewSession(t.Context(), Setup{
+		Provider: prov, Kit: mustKit(t), Grant: Advisor,
+		Prompt: "you are a test agent", Logger: quietLogger(),
+	}, Budget{MaxIterations: 2, TurnTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer sess.Close()
+
+	shot := llm.Attachment{MediaType: "image/png", Data: []byte{0x89, 0x50}, Name: "shot.png"}
+	require.NoError(t, sess.SendWith("what failed here?", shot))
+	for ev := range sess.Events() {
+		if ev.Type == EventDone {
+			break
+		}
+	}
+
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	require.Len(t, prov.seen, 1)
+	sent := prov.seen[0].Messages[0]
+	require.Equal(t, llm.RoleUser, sent.Role)
+	require.Equal(t, "what failed here?", sent.Text)
+	require.Equal(t, []llm.Attachment{shot}, sent.Attachments)
+}
+
+func TestAnUnsendableAttachmentIsNeverAdmitted(t *testing.T) {
+	prov := &fakeProvider{}
+	sess, err := NewSession(t.Context(), Setup{
+		Provider: prov, Kit: mustKit(t), Grant: Advisor,
+		Prompt: "you are a test agent", Logger: quietLogger(),
+	}, Budget{MaxIterations: 2, TurnTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer sess.Close()
+
+	// Rejected at the door: a durably admitted prompt that cannot be sent would
+	// be replayed into the same failure on every recovery.
+	err = sess.SendWith("look at this", llm.Attachment{MediaType: "text/csv", Data: []byte("a,b")})
+	require.ErrorContains(t, err, "text/csv")
+
+	_, err = sess.Submit(Prompt{
+		ID: "p1", Text: "and this",
+		Attachments: []llm.Attachment{{MediaType: "image/png"}},
+	})
+	require.ErrorContains(t, err, "is empty")
 }

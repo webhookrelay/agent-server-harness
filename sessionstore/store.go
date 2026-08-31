@@ -7,11 +7,13 @@
 //	recorder := store.Recorder(sessionID)
 //	session, _ := harness.NewSession(ctx, harness.Setup{
 //		History:      history,
+//		Admissions:   store.Admissions(sessionID),
 //		OnCheckpoint: store.Checkpoint(sessionID),
 //		OnInference:  recorder.Inference,
 //		OnTurn:       recorder.Hook(),
 //		...
 //	}, budget)
+//	_, _ = session.Submit(harness.Prompt{ID: requestID, Text: text})
 //	kit = kit.Guarded(store.Guard(sessionID)) // tool-call analytics, optional
 //
 // A backend that already holds a *gorm.DB passes it straight in — same
@@ -36,6 +38,7 @@ import (
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/llm"
@@ -56,25 +59,33 @@ type SessionRecord struct {
 	Turns         int
 	LastStopCause string `gorm:"size:32"`
 
-	InputTokens       int
-	OutputTokens      int
-	CacheReadTokens   int
-	CacheWriteTokens  int
-	ToolCalls         int
-	Iterations        int
-	ModelCalls        int
-	ModelFailures     int
-	ModelLatencyMs    int64
-	TTFTSamples       int
-	TTFTTotalMs       int64
-	GenerationMs      int64
-	TimedOutputTokens int
+	InputTokens         int
+	OutputTokens        int
+	CacheReadTokens     int
+	CacheWriteTokens    int
+	ToolCalls           int
+	Iterations          int
+	ModelCalls          int
+	ModelFailures       int
+	ModelLatencyMs      int64
+	TTFTSamples         int
+	TTFTTotalMs         int64
+	GenerationMs        int64
+	TimedOutputTokens   int
+	ExpectedCacheTokens int
+	CacheMissTokens     int
+	CacheMissCostUSD    float64
 }
 
 func (SessionRecord) TableName() string { return "agent_sessions" }
 
-// MessageRecord is one history message. ToolCalls and ToolResults are JSON
-// blobs of the llm types: they are payload, not query surface.
+// MessageRecord is one history message. ToolCalls, ToolResults and Attachments
+// are JSON blobs of the llm types: they are payload, not query surface.
+//
+// Attachments carry raw image bytes, so a turn where someone pasted screenshots
+// writes a correspondingly large row. Storing them is deliberate: a resumed
+// conversation that silently lost its images would leave the agent answering
+// confidently about something it can no longer see.
 type MessageRecord struct {
 	ID          uint   `gorm:"primaryKey"`
 	SessionID   string `gorm:"index;size:128"`
@@ -83,6 +94,7 @@ type MessageRecord struct {
 	Text        string
 	ToolCalls   []byte
 	ToolResults []byte
+	Attachments []byte
 }
 
 func (MessageRecord) TableName() string { return "agent_session_messages" }
@@ -99,6 +111,10 @@ type ToolCallRecord struct {
 	Missing    string `gorm:"size:64"`
 	DurationMs int64
 	Summary    string
+	TurnID     string `gorm:"index;size:256"`
+	RequestID  string `gorm:"index;size:256"`
+	CallID     string `gorm:"size:256"`
+	Iteration  int
 }
 
 func (ToolCallRecord) TableName() string { return "agent_session_tool_calls" }
@@ -121,6 +137,18 @@ type InferenceRecord struct {
 	CacheRead             int
 	CacheWrite            int
 	OutputTokensPerSecond float64
+	TurnID                string `gorm:"index;size:256"`
+	RequestID             string `gorm:"index;size:256"`
+	Iteration             int
+	Kind                  string `gorm:"size:32"`
+	PrefixHash            string `gorm:"size:64"`
+	ExpectedCacheTokens   int
+	CacheMissTokens       int
+	CacheMissReason       string `gorm:"size:32"`
+	IdleSincePreviousMs   int64
+	PrefixChanged         bool
+	ProviderChanged       bool
+	CacheMissCostUSD      float64
 }
 
 func (InferenceRecord) TableName() string { return "agent_session_inferences" }
@@ -138,6 +166,71 @@ type ReviewRecord struct {
 }
 
 func (ReviewRecord) TableName() string { return "agent_session_reviews" }
+
+// FindingRecord is the normalized, queryable projection of one report
+// finding. The full immutable report remains on ReviewRecord; this row lets a
+// host find repeated mistakes and heuristic candidates without decoding every
+// transcript review.
+type FindingRecord struct {
+	ID           uint   `gorm:"primaryKey"`
+	ReviewID     uint   `gorm:"index"`
+	SessionID    string `gorm:"index;size:128"`
+	CreatedAt    time.Time
+	Analyzer     string `gorm:"index;size:128"`
+	Code         string `gorm:"index;size:128"`
+	Category     string `gorm:"index;size:64"`
+	Severity     string `gorm:"index;size:16"`
+	Title        string
+	Improvement  string
+	Evidence     []byte
+	HasHeuristic bool
+	Trigger      string
+	Instruction  string
+	Confidence   float64
+}
+
+func (FindingRecord) TableName() string { return "agent_session_review_findings" }
+
+// FindingQuery filters findings across an explicit host-authorized set of
+// session ids. Empty filters mean all findings within that set, never all
+// tenants in the database.
+type FindingQuery struct {
+	Codes          []string
+	Categories     []string
+	Severities     []string
+	Analyzer       string
+	HeuristicsOnly bool
+	Limit          int
+	Offset         int
+}
+
+type FindingStat struct {
+	Code     string
+	Category string
+	Severity string
+	Count    int64
+	Sessions int64
+}
+
+// PromptRecord is the durable inbox for one idempotent user request. The
+// composite key keeps caller-supplied ids scoped to the host-authorized
+// session closure rather than making them global account identifiers.
+type PromptRecord struct {
+	SessionID string `gorm:"primaryKey;size:128"`
+	PromptID  string `gorm:"primaryKey;size:256"`
+	Text      string
+	// Attachments is the JSON of the prompt's llm.Attachment slice. A recovered
+	// prompt that never started is re-sent from this row, so dropping them here
+	// would replay the message without its images.
+	Attachments []byte
+	State       string `gorm:"index;size:16"`
+	StopCause   string `gorm:"size:32"`
+	AcceptedAt  time.Time
+	StartedAt   *time.Time
+	SettledAt   *time.Time
+}
+
+func (PromptRecord) TableName() string { return "agent_session_prompts" }
 
 // StoredReview is one decoded review and its storage identity.
 type StoredReview struct {
@@ -161,7 +254,7 @@ func New(db *gorm.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("sessionstore: db is nil")
 	}
-	if err := db.AutoMigrate(&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}, &InferenceRecord{}, &ReviewRecord{}); err != nil {
+	if err := db.AutoMigrate(&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}, &InferenceRecord{}, &ReviewRecord{}, &FindingRecord{}, &PromptRecord{}); err != nil {
 		return nil, fmt.Errorf("sessionstore: automigrate: %w", err)
 	}
 	return &Store{db: db, Log: observe.NopLogger()}, nil
@@ -214,6 +307,9 @@ func (s *Store) saveTurn(ctx context.Context, id string, history []llm.Message,
 		rec.TTFTTotalMs += totals.TTFTTotalMs
 		rec.GenerationMs += totals.GenerationMs
 		rec.TimedOutputTokens += totals.TimedOutputTokens
+		rec.ExpectedCacheTokens += totals.ExpectedCacheTokens
+		rec.CacheMissTokens += totals.CacheMissTokens
+		rec.CacheMissCostUSD += totals.CacheMissCostUSD
 		if err := tx.Save(&rec).Error; err != nil {
 			return err
 		}
@@ -225,6 +321,12 @@ func (s *Store) saveTurn(ctx context.Context, id string, history []llm.Message,
 			if err := tx.Create(&inferences).Error; err != nil {
 				return err
 			}
+		}
+		now := time.Now().UTC()
+		if err := tx.Model(&PromptRecord{}).
+			Where("session_id = ? AND state = ?", id, harness.AdmissionRunning).
+			Updates(map[string]any{"state": harness.AdmissionSettled, "stop_cause": string(cause), "settled_at": &now}).Error; err != nil {
+			return err
 		}
 		return nil
 	})
@@ -256,6 +358,137 @@ func (s *Store) Checkpoint(id string) func(context.Context, []llm.Message) error
 	}
 }
 
+type admissions struct {
+	store *Store
+	id    string
+}
+
+// Admissions returns a durable prompt inbox bound to one host-authorized
+// session id. Wire it to harness.Setup.Admissions alongside Checkpoint and a
+// turn hook/Recorder.
+func (s *Store) Admissions(id string) harness.PromptAdmissions {
+	return &admissions{store: s, id: id}
+}
+
+func (a *admissions) Admit(ctx context.Context, prompt harness.Prompt) (harness.AdmissionReceipt, error) {
+	if a.id == "" {
+		return harness.AdmissionReceipt{}, fmt.Errorf("sessionstore: session id is required")
+	}
+	if prompt.ID == "" {
+		return harness.AdmissionReceipt{}, harness.ErrEmptyPromptID
+	}
+	var receipt harness.AdmissionReceipt
+	err := a.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var session SessionRecord
+		if err := tx.Where("id = ?", a.id).FirstOrCreate(&session, SessionRecord{ID: a.id}).Error; err != nil {
+			return err
+		}
+		row := PromptRecord{
+			SessionID: a.id, PromptID: prompt.ID, Text: prompt.Text,
+			State: string(harness.AdmissionAccepted), AcceptedAt: time.Now().UTC(),
+		}
+		if len(prompt.Attachments) > 0 {
+			encoded, err := json.Marshal(prompt.Attachments)
+			if err != nil {
+				return fmt.Errorf("sessionstore: encoding prompt attachments: %w", err)
+			}
+			row.Attachments = encoded
+		}
+		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		if created.Error != nil {
+			return created.Error
+		}
+		var existing PromptRecord
+		if err := tx.Where("session_id = ? AND prompt_id = ?", a.id, prompt.ID).First(&existing).Error; err != nil {
+			return err
+		}
+		if existing.Text != prompt.Text {
+			return fmt.Errorf("sessionstore: prompt id %q was already admitted with different text", prompt.ID)
+		}
+		receipt = harness.AdmissionReceipt{
+			ID: prompt.ID, State: harness.AdmissionState(existing.State), New: created.RowsAffected == 1,
+		}
+		return nil
+	})
+	return receipt, err
+}
+
+func (a *admissions) Recover(ctx context.Context) ([]harness.AdmittedPrompt, error) {
+	if a.id == "" {
+		return nil, fmt.Errorf("sessionstore: session id is required")
+	}
+	var rows []PromptRecord
+	if err := a.store.db.WithContext(ctx).
+		Where("session_id = ? AND state IN ?", a.id, []string{string(harness.AdmissionAccepted), string(harness.AdmissionRunning)}).
+		Order("accepted_at asc").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	history, _, err := a.store.loadHistory(ctx, a.id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]harness.AdmittedPrompt, 0, len(rows))
+	for _, row := range rows {
+		recovered := harness.Prompt{ID: row.PromptID, Text: row.Text}
+		if len(row.Attachments) > 0 {
+			if err := json.Unmarshal(row.Attachments, &recovered.Attachments); err != nil {
+				return nil, fmt.Errorf("sessionstore: decoding prompt attachments for %q: %w", row.PromptID, err)
+			}
+		}
+		out = append(out, harness.AdmittedPrompt{
+			Prompt: recovered,
+			Resume: row.State == string(harness.AdmissionRunning) && len(history) > 0,
+		})
+	}
+	return out, nil
+}
+
+func (a *admissions) Start(ctx context.Context, promptID string) error {
+	return a.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row PromptRecord
+		if err := tx.Where("session_id = ? AND prompt_id = ?", a.id, promptID).First(&row).Error; err != nil {
+			return err
+		}
+		if row.State == string(harness.AdmissionRunning) {
+			return nil
+		}
+		if row.State != string(harness.AdmissionAccepted) {
+			return fmt.Errorf("sessionstore: prompt %q is already %s", promptID, row.State)
+		}
+		now := time.Now().UTC()
+		return tx.Model(&row).Updates(map[string]any{
+			"state": string(harness.AdmissionRunning), "started_at": &now,
+		}).Error
+	})
+}
+
+func (a *admissions) Settle(ctx context.Context, promptID string, cause harness.StopCause) error {
+	return a.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row PromptRecord
+		if err := tx.Where("session_id = ? AND prompt_id = ?", a.id, promptID).First(&row).Error; err != nil {
+			return err
+		}
+		if row.State == string(harness.AdmissionSettled) {
+			return nil
+		}
+		now := time.Now().UTC()
+		return tx.Model(&row).Updates(map[string]any{
+			"state": string(harness.AdmissionSettled), "stop_cause": string(cause), "settled_at": &now,
+		}).Error
+	})
+}
+
+// Prompts lists durable admissions in arrival order for operations/debugging.
+func (s *Store) Prompts(ctx context.Context, id string, limit int) ([]PromptRecord, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var out []PromptRecord
+	err := s.db.WithContext(ctx).Where("session_id = ?", id).
+		Order("accepted_at asc").Limit(limit).Find(&out).Error
+	return out, err
+}
+
 // replaceHistory is shared by final saves and in-progress checkpoints.
 // Replacing is intentional: compaction rewrites a prefix, so append-only rows
 // would need a second protocol for invalidating an older surface.
@@ -275,6 +508,11 @@ func replaceHistory(tx *gorm.DB, id string, history []llm.Message) error {
 		if len(m.ToolResults) > 0 {
 			if row.ToolResults, err = json.Marshal(m.ToolResults); err != nil {
 				return fmt.Errorf("encoding tool results: %w", err)
+			}
+		}
+		if len(m.Attachments) > 0 {
+			if row.Attachments, err = json.Marshal(m.Attachments); err != nil {
+				return fmt.Errorf("encoding attachments: %w", err)
 			}
 		}
 		rows = append(rows, row)
@@ -320,6 +558,11 @@ func (s *Store) loadMessages(ctx context.Context, id string) ([]llm.Message, err
 	out := make([]llm.Message, 0, len(rows))
 	for _, row := range rows {
 		m := llm.Message{Role: llm.Role(row.Role), Text: row.Text}
+		if len(row.Attachments) > 0 {
+			if err := json.Unmarshal(row.Attachments, &m.Attachments); err != nil {
+				return nil, fmt.Errorf("sessionstore: message %d attachments: %w", row.Seq, err)
+			}
+		}
 		if len(row.ToolCalls) > 0 {
 			if err := json.Unmarshal(row.ToolCalls, &m.ToolCalls); err != nil {
 				return nil, fmt.Errorf("sessionstore: message %d: %w", row.Seq, err)
@@ -363,11 +606,17 @@ func repairHistory(in []llm.Message) []llm.Message {
 			}
 		}
 		var repairs []llm.ToolResult
+		firstMissing := true
 		for _, c := range m.ToolCalls {
 			if !answered[c.ID] {
+				content := "This call was not run because an earlier call in its sequential batch was interrupted."
+				if firstMissing {
+					content = "This call was interrupted before its result was durably recorded. Its outcome is unknown; inspect current state before retrying a mutation."
+					firstMissing = false
+				}
 				repairs = append(repairs, llm.ToolResult{
 					CallID:  c.ID,
-					Content: "This call was interrupted before it produced a result.",
+					Content: content,
 					IsError: true,
 				})
 			}
@@ -430,6 +679,12 @@ func (r *Recorder) Inference(trace harness.InferenceTrace) {
 		InputTokens: trace.Usage.InputTokens, OutputTokens: trace.Usage.OutputTokens,
 		CacheRead: trace.Usage.CacheRead, CacheWrite: trace.Usage.CacheWrite,
 		OutputTokensPerSecond: trace.OutputTokensPerSecond(),
+		TurnID:                trace.TurnID, RequestID: trace.RequestID, Iteration: trace.Iteration,
+		Kind: trace.Kind, PrefixHash: trace.PrefixHash,
+		ExpectedCacheTokens: trace.ExpectedCacheTokens, CacheMissTokens: trace.CacheMissTokens,
+		CacheMissReason: trace.CacheMissReason, IdleSincePreviousMs: trace.IdleSincePrevious.Milliseconds(),
+		PrefixChanged: trace.PrefixChanged, ProviderChanged: trace.ProviderChanged,
+		CacheMissCostUSD: trace.CacheMissCostUSD,
 	}
 	if row.At.IsZero() {
 		row.At = time.Now().UTC()
@@ -473,6 +728,7 @@ func (s *Store) Guard(id string) harness.Guard {
 			SessionID: id, At: time.Now().UTC(), Tool: t.Tool,
 			Refused: t.Refused, Failed: t.Failed, Missing: t.Missing.String(),
 			DurationMs: t.Duration.Milliseconds(), Summary: t.Summary,
+			TurnID: t.TurnID, RequestID: t.RequestID, CallID: t.CallID, Iteration: t.Iteration,
 		}
 		if t.Missing.Access == 0 {
 			row.Missing = ""
@@ -559,7 +815,9 @@ func (s *Store) Transcript(ctx context.Context, id string, callLimit int) (sessi
 			ModelCalls: rec.ModelCalls, ModelFailures: rec.ModelFailures,
 			ModelLatencyMs: rec.ModelLatencyMs, TTFTSamples: rec.TTFTSamples,
 			TTFTTotalMs: rec.TTFTTotalMs, GenerationMs: rec.GenerationMs,
-			TimedOutputTokens: rec.TimedOutputTokens,
+			TimedOutputTokens:   rec.TimedOutputTokens,
+			ExpectedCacheTokens: rec.ExpectedCacheTokens,
+			CacheMissTokens:     rec.CacheMissTokens, CacheMissCostUSD: rec.CacheMissCostUSD,
 		},
 	}, true, nil
 }
@@ -588,11 +846,37 @@ func (s *Store) SaveReview(ctx context.Context, id string, report sessionreview.
 	if err != nil {
 		return 0, fmt.Errorf("sessionstore: encoding review: %w", err)
 	}
-	row := ReviewRecord{
-		SessionID: id, CreatedAt: report.CreatedAt, Analyzer: report.Analyzer,
-		FindingCount: len(report.Findings), Report: raw,
-	}
-	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
+	row := ReviewRecord{SessionID: id, CreatedAt: report.CreatedAt, Analyzer: report.Analyzer,
+		FindingCount: len(report.Findings), Report: raw}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		findings := make([]FindingRecord, 0, len(report.Findings))
+		for _, finding := range report.Findings {
+			evidence, err := json.Marshal(finding.Evidence)
+			if err != nil {
+				return fmt.Errorf("sessionstore: encoding finding evidence: %w", err)
+			}
+			record := FindingRecord{
+				ReviewID: row.ID, SessionID: id, CreatedAt: report.CreatedAt, Analyzer: report.Analyzer,
+				Code: finding.Code, Category: finding.Category, Severity: string(finding.Severity),
+				Title: finding.Title, Improvement: finding.Improvement, Evidence: evidence,
+			}
+			if finding.Heuristic != nil {
+				record.HasHeuristic = true
+				record.Trigger = finding.Heuristic.Trigger
+				record.Instruction = finding.Heuristic.Instruction
+				record.Confidence = finding.Heuristic.Confidence
+			}
+			findings = append(findings, record)
+		}
+		if len(findings) > 0 {
+			return tx.Create(&findings).Error
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	return row.ID, nil
@@ -619,6 +903,57 @@ func (s *Store) Reviews(ctx context.Context, id string, limit int) ([]StoredRevi
 	return out, nil
 }
 
+// Findings searches normalized findings across only the session ids the host
+// has already authorized. Requiring a non-empty set prevents an analytics
+// convenience call from becoming a cross-tenant read primitive.
+func (s *Store) Findings(ctx context.Context, sessionIDs []string, query FindingQuery) ([]FindingRecord, error) {
+	if len(sessionIDs) == 0 {
+		return nil, fmt.Errorf("sessionstore: at least one authorized session id is required")
+	}
+	db := applyFindingQuery(s.db.WithContext(ctx).Where("session_id IN ?", sessionIDs), query)
+	limit := query.Limit
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	var out []FindingRecord
+	err := db.Order("created_at desc, id desc").Limit(limit).Offset(max(0, query.Offset)).Find(&out).Error
+	return out, err
+}
+
+// FindingStats groups repeated mistakes across an explicit authorized session
+// set. It is the small dashboard surface needed to decide which inert
+// heuristic candidates deserve human promotion.
+func (s *Store) FindingStats(ctx context.Context, sessionIDs []string, query FindingQuery) ([]FindingStat, error) {
+	if len(sessionIDs) == 0 {
+		return nil, fmt.Errorf("sessionstore: at least one authorized session id is required")
+	}
+	db := applyFindingQuery(s.db.WithContext(ctx).Model(&FindingRecord{}).
+		Where("session_id IN ?", sessionIDs), query)
+	var out []FindingStat
+	err := db.Select("code, category, severity, COUNT(*) AS count, COUNT(DISTINCT session_id) AS sessions").
+		Group("code, category, severity").Order("count desc, code asc").Scan(&out).Error
+	return out, err
+}
+
+func applyFindingQuery(db *gorm.DB, query FindingQuery) *gorm.DB {
+	if len(query.Codes) > 0 {
+		db = db.Where("code IN ?", query.Codes)
+	}
+	if len(query.Categories) > 0 {
+		db = db.Where("category IN ?", query.Categories)
+	}
+	if len(query.Severities) > 0 {
+		db = db.Where("severity IN ?", query.Severities)
+	}
+	if query.Analyzer != "" {
+		db = db.Where("analyzer = ?", query.Analyzer)
+	}
+	if query.HeuristicsOnly {
+		db = db.Where("has_heuristic = ?", true)
+	}
+	return db
+}
+
 // Delete removes a session and everything under it.
 func (s *Store) Delete(ctx context.Context, id string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -632,6 +967,12 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 			return err
 		}
 		if err := tx.Where("session_id = ?", id).Delete(&ReviewRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", id).Delete(&FindingRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", id).Delete(&PromptRecord{}).Error; err != nil {
 			return err
 		}
 		return tx.Where("id = ?", id).Delete(&SessionRecord{}).Error

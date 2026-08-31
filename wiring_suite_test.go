@@ -8,18 +8,12 @@ import (
 	"github.com/webhookrelay/agent-server-harness/harnesstest"
 )
 
-// The generic conformance suite from harnesstest, run against the real
-// assembly: every tool well-formed, every one refused under an empty grant,
-// unknown tools survivable. The webhookrelay-specific partition assertions
-// stay in wiring_smoke_test.go; this proves the assembly against the rules
-// any harness kit must satisfy.
-func TestKitConformance(t *testing.T) {
-	kit, _ := fullKit(t)
-	suite.Run(t, &harnesstest.KitSuite{Kit: kit})
-}
-
-// The loop conformance suite needs no host wiring at all; running it here
-// pins the session invariants this repo's tools rely on.
+// The loop conformance suite needs no host wiring at all: it pins the session
+// invariants every tool in this repo relies on.
+//
+// Its companion, KitSuite, has to run against a real assembly, and this
+// package has none — the root imports no tool group by design (invariant 1).
+// It runs in examples/whr-agent instead, against the Webhook Relay kit.
 func TestLoopConformance(t *testing.T) {
 	suite.Run(t, &harnesstest.LoopSuite{})
 }

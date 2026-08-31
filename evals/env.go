@@ -25,10 +25,10 @@ import (
 
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/evalkit"
+	relaytools "github.com/webhookrelay/agent-server-harness/examples/whr-agent/relay"
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/subagents"
 	"github.com/webhookrelay/agent-server-harness/tools/codemode"
-	relaytools "github.com/webhookrelay/agent-server-harness/tools/relay"
 	"github.com/webhookrelay/agent-server-harness/workspace"
 )
 

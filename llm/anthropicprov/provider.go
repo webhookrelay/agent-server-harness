@@ -4,6 +4,7 @@ package anthropicprov
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,11 @@ type Config struct {
 	Model  string
 	// MaxTokens caps a single turn. Request.MaxTokens overrides it per call.
 	MaxTokens int
+	// ContextTokens enables automatic harness compaction at this deployment's
+	// actual context window. Zero leaves compaction policy to the host.
+	ContextTokens int
+	// Pricing is optional and used only for cache-cost telemetry estimates.
+	Pricing *llm.Pricing
 	// Effort tunes thinking depth and overall token spend: low, medium, high,
 	// xhigh, max. Empty means the API default (high).
 	Effort string
@@ -51,6 +57,7 @@ type Provider struct {
 	model     string
 	maxTokens int
 	effort    anthropic.OutputConfigEffort
+	info      llm.ModelInfo
 }
 
 // New builds a provider.
@@ -76,15 +83,32 @@ func New(cfg Config) *Provider {
 	if maxTokens <= 0 {
 		maxTokens = DefaultMaxTokens
 	}
+	var pricing *llm.Pricing
+	if cfg.Pricing != nil {
+		copy := *cfg.Pricing
+		pricing = &copy
+	}
 	return &Provider{
 		client:    anthropic.NewClient(opts...),
 		model:     model,
 		maxTokens: maxTokens,
 		effort:    anthropic.OutputConfigEffort(cfg.Effort),
+		info: llm.ModelInfo{
+			ContextTokens: cfg.ContextTokens, MaxOutputTokens: maxTokens,
+			SupportsTools: true, SupportsReasoning: true, Pricing: pricing,
+		},
 	}
 }
 
 func (p *Provider) Name() string { return "anthropic/" + p.model }
+func (p *Provider) ModelInfo() llm.ModelInfo {
+	info := p.info
+	if info.Pricing != nil {
+		copy := *info.Pricing
+		info.Pricing = &copy
+	}
+	return info
+}
 
 // Infer runs one turn to completion.
 func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
@@ -233,6 +257,9 @@ func toAnthropicMessages(messages []llm.Message) ([]anthropic.MessageParam, erro
 		case llm.RoleAssistant:
 			// Replay the provider's own representation when we have it, so
 			// thinking blocks and exact tool-call encoding survive the round trip.
+			if err := llm.ValidateAttachments(m.Role, m.Attachments); err != nil {
+				return nil, fmt.Errorf("anthropicprov: assistant message %d: %w", i, err)
+			}
 			if param, ok := m.Opaque.(anthropic.MessageParam); ok {
 				out = append(out, param)
 				continue
@@ -257,9 +284,18 @@ func toAnthropicMessages(messages []llm.Message) ([]anthropic.MessageParam, erro
 			// All results for the preceding assistant turn must arrive in one
 			// user message; splitting them teaches the model to stop calling
 			// tools in parallel.
-			blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.ToolResults)+1)
+			blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.ToolResults)+len(m.Attachments)+1)
 			for _, tr := range m.ToolResults {
 				blocks = append(blocks, anthropic.NewToolResultBlock(tr.CallID, tr.Content, tr.IsError))
+			}
+			if err := llm.ValidateAttachments(m.Role, m.Attachments); err != nil {
+				return nil, fmt.Errorf("anthropicprov: user message %d: %w", i, err)
+			}
+			// Images before the text: the model reads the question last, which
+			// is what the vendor's own guidance asks for on multi-image turns.
+			for _, a := range m.Attachments {
+				blocks = append(blocks, anthropic.NewImageBlockBase64(
+					a.MediaType, base64.StdEncoding.EncodeToString(a.Data)))
 			}
 			if m.Text != "" {
 				blocks = append(blocks, anthropic.NewTextBlock(m.Text))

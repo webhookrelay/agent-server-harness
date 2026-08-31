@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
+  <title id="title">Durable session, recovery, and analysis workflow</title>
+  <desc id="desc">A user prompt is idempotently admitted, executed with checkpoints and correlated telemetry, settled, then reviewed offline. On restart, accepted prompts are queued and running prompts resume from history. Interrupted sequential tool batches mark the first missing outcome unknown and later calls not run.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#08111f"/>
+      <stop offset="1" stop-color="#101d35"/>
+    </linearGradient>
+    <linearGradient id="active" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#123b56"/>
+      <stop offset="1" stop-color="#17304f"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-20%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000814" flood-opacity=".42"/>
+    </filter>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0 0 9 4.5 0 9Z" fill="#69d6ff"/>
+    </marker>
+    <style>
+      .title{font:700 28px ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;fill:#f4f8ff}
+      .sub{font:400 14px ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;fill:#9eb1c8}
+      .h{font:700 16px ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;fill:#f4f8ff}
+      .t{font:400 13px ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;fill:#bfcee0}
+      .mono{font:600 12px ui-monospace,SFMono-Regular,Consolas,monospace;fill:#8ce3ff}
+      .state{font:700 12px ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;letter-spacing:.08em;fill:#07111f}
+      .line{fill:none;stroke:#69d6ff;stroke-width:2;marker-end:url(#arrow)}
+      .dash{fill:none;stroke:#7087a4;stroke-width:1.5;stroke-dasharray:6 7;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1200" height="760" rx="26" fill="url(#bg)"/>
+  <circle cx="1080" cy="80" r="170" fill="#16365b" opacity=".24"/>
+  <circle cx="120" cy="720" r="190" fill="#0d5062" opacity=".16"/>
+
+  <text x="60" y="62" class="title">Durable agent session workflow</text>
+  <text x="60" y="88" class="sub">Idempotent admission • crash-safe continuation • content-free correlation • offline learning</text>
+
+  <g filter="url(#shadow)">
+    <rect x="60" y="135" width="220" height="128" rx="18" fill="#12243c" stroke="#385577"/>
+    <text x="84" y="168" class="h">1  Host admits prompt</text>
+    <text x="84" y="194" class="mono">Submit({requestID, text})</text>
+    <text x="84" y="219" class="t">Persist before queueing.</text>
+    <text x="84" y="240" class="t">Same ID + text is a no-op.</text>
+
+    <rect x="340" y="135" width="230" height="128" rx="18" fill="url(#active)" stroke="#3ca7c6"/>
+    <text x="364" y="168" class="h">2  Session runs</text>
+    <text x="364" y="194" class="mono">infer → Kit.Run → append</text>
+    <text x="364" y="219" class="t">Checkpoint each transition</text>
+    <text x="364" y="240" class="t">and each completed result.</text>
+
+    <rect x="630" y="135" width="230" height="128" rx="18" fill="#12243c" stroke="#385577"/>
+    <text x="654" y="168" class="h">3  Correlate facts</text>
+    <text x="654" y="194" class="mono">turn / request / call</text>
+    <text x="654" y="219" class="t">Latency, TTFT, tokens, cache</text>
+    <text x="654" y="240" class="t">without prompt contents.</text>
+
+    <rect x="920" y="135" width="220" height="128" rx="18" fill="#12243c" stroke="#385577"/>
+    <text x="944" y="168" class="h">4  Settle turn</text>
+    <text x="944" y="194" class="mono">complete | honest stop</text>
+    <text x="944" y="219" class="t">History, totals and provider</text>
+    <text x="944" y="240" class="t">attempts commit together.</text>
+  </g>
+
+  <path class="line" d="M280 199H330"/>
+  <path class="line" d="M570 199H620"/>
+  <path class="line" d="M860 199H910"/>
+
+  <g>
+    <rect x="91" y="282" width="92" height="28" rx="14" fill="#83e6c2"/>
+    <text x="137" y="301" text-anchor="middle" class="state">ACCEPTED</text>
+    <rect x="409" y="282" width="92" height="28" rx="14" fill="#69d6ff"/>
+    <text x="455" y="301" text-anchor="middle" class="state">RUNNING</text>
+    <rect x="984" y="282" width="92" height="28" rx="14" fill="#c5a8ff"/>
+    <text x="1030" y="301" text-anchor="middle" class="state">SETTLED</text>
+  </g>
+
+  <rect x="60" y="356" width="510" height="264" rx="20" fill="#0d1a2c" stroke="#34506f"/>
+  <text x="86" y="390" class="h">Restart reconciliation</text>
+  <text x="86" y="416" class="sub">The store recovers state; the model never guesses what executed.</text>
+
+  <rect x="88" y="449" width="200" height="60" rx="13" fill="#132944" stroke="#3b698e"/>
+  <text x="106" y="474" class="mono">accepted</text>
+  <text x="106" y="495" class="t">queue original prompt</text>
+  <rect x="340" y="449" width="200" height="60" rx="13" fill="#132944" stroke="#3b698e"/>
+  <text x="358" y="474" class="mono">running</text>
+  <text x="358" y="495" class="t">resume checkpoint; no duplicate</text>
+  <path class="line" d="M288 479H330"/>
+
+  <rect x="88" y="538" width="452" height="57" rx="13" fill="#2b2232" stroke="#ab6d9c"/>
+  <circle cx="111" cy="566" r="7" fill="#ffb86b"/>
+  <text x="130" y="562" class="t">first missing result → <tspan class="mono">outcome unknown</tspan></text>
+  <text x="130" y="582" class="t">later sequential calls → <tspan class="mono">not run</tspan></text>
+
+  <rect x="630" y="356" width="510" height="264" rx="20" fill="#0d1a2c" stroke="#34506f"/>
+  <text x="656" y="390" class="h">Offline analysis loop</text>
+  <text x="656" y="416" class="sub">Queryable evidence proposes improvements; it never edits the prompt.</text>
+
+  <rect x="658" y="450" width="138" height="72" rx="13" fill="#132944" stroke="#3b698e"/>
+  <text x="727" y="478" text-anchor="middle" class="mono">transcript</text>
+  <text x="727" y="500" text-anchor="middle" class="t">+ audit rows</text>
+  <rect x="816" y="450" width="138" height="72" rx="13" fill="#132944" stroke="#3b698e"/>
+  <text x="885" y="478" text-anchor="middle" class="mono">findings</text>
+  <text x="885" y="500" text-anchor="middle" class="t">normalized</text>
+  <rect x="974" y="450" width="138" height="72" rx="13" fill="#132944" stroke="#3b698e"/>
+  <text x="1043" y="478" text-anchor="middle" class="mono">stats</text>
+  <text x="1043" y="500" text-anchor="middle" class="t">authorized set</text>
+  <path class="line" d="M796 486H806"/>
+  <path class="line" d="M954 486H964"/>
+
+  <rect x="658" y="548" width="454" height="47" rx="13" fill="#152b2b" stroke="#4b9278"/>
+  <text x="885" y="577" text-anchor="middle" class="t">Human promotion only: heuristic candidates remain inert</text>
+
+  <path class="dash" d="M1030 320V339Q1030 346 1023 346H885V440"/>
+  <path class="dash" d="M455 320V339Q455 346 448 346H315V346"/>
+
+  <text x="60" y="688" class="h">Cache attribution</text>
+  <text x="60" y="716" class="t">prefix hash · expected reusable tokens · missed tokens · idle time · prefix/provider change · optional USD estimate</text>
+  <rect x="930" y="678" width="210" height="42" rx="21" fill="#112f3d" stroke="#2ba6c8"/>
+  <text x="1035" y="704" text-anchor="middle" class="mono">content never stored here</text>
+</svg>

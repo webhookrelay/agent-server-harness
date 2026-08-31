@@ -167,8 +167,9 @@ Two phases: once at startup, once per request.
 // ── at process start ───────────────────────────────────────────────
 guides, err := playbooks.Load(os.Getenv("PLAYBOOKS_DIR"))
 provider := anthropicprov.New(anthropicprov.Config{
-    Model:  "claude-opus-5",
-    Effort: "high",
+    Model:         "claude-opus-5",
+    Effort:        "high",
+    ContextTokens: 200_000, // lets Session derive its compaction policy
 })
 knowledge, err := knowledgetools.New(knowledgetools.Options{
     Sources: []knowledgetools.Source{{
@@ -200,6 +201,11 @@ semantic, err := sessionreview.ModelReview(ctx, reviewProvider, transcript,
         Criteria: []string{"correctness", "efficient function testing"},
     })
 _, err = sessions.SaveReview(ctx, conversationID, semantic)
+
+// Cross-session analysis always receives an explicit authorized set; an empty
+// set is rejected rather than silently searching every tenant.
+stats, err := sessions.FindingStats(ctx, authorizedConversationIDs,
+    sessionstore.FindingQuery{HeuristicsOnly: true})
 ```
 
 `conversationID` must already be authorized for the tenant, just as it is when
@@ -276,7 +282,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
         Grant:    grant,
         SessionID: conversationID,
         History:   history,
-        Compact:   &harness.CompactPolicy{ContextTokens: 200_000},
+        Admissions: sessions.Admissions(conversationID),
         OnCheckpoint: sessions.Checkpoint(conversationID),
         OnInference:  recorder.Inference,
         OnTurn:       recorder.Hook(),
@@ -290,7 +296,8 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
     }, harness.DefaultBudget())
     defer session.Close()
 
-    session.Send(prompt)
+    // The request/job id is the idempotency key and the durable turn id.
+    _, err = session.Submit(harness.Prompt{ID: requestID, Text: prompt})
     for event := range session.Events() {
         s.writeSSE(w, event)
         if event.Type == harness.EventDone {
@@ -300,11 +307,21 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
+`Admissions` persists a prompt as `accepted` before `Submit` returns, changes it
+to `running` when the session begins, and settles it with the turn outcome.
+Submitting the same id and text is a no-op; reusing the id for different text is
+rejected. After restart, accepted prompts are queued and running prompts resume
+from checkpointed history without appending the user's request again.
+
 `OnCheckpoint` saves the opening user message, every assistant turn, and every
 completed tool result before the loop moves on. If the process exits halfway
-through a tool batch, `History` repairs only the calls that never completed;
-already recorded work is not silently run again. `CompactPolicy` can summarize
-a balanced prefix inside one long tool loop, not just older user turns.
+through a sequential tool batch, the first missing result is marked **outcome
+unknown** and later missing calls are marked **not run**. That distinction
+prevents a resumed agent from blindly replaying a mutation whose response was
+lost. Provider-supplied `ModelInfo.ContextTokens` enables the same balanced
+compaction policy without a separate model-name catalog.
+
+![Durable session workflow: idempotent admission, checkpoint recovery, correlated telemetry, and offline findings](docs/diagrams/durable-session-workflow.svg)
 
 `delegate_research` accepts two to four independent assignments and runs their
 child sessions concurrently. Each child receives only the intersection of the
@@ -317,13 +334,103 @@ cost ceiling is explicit: `MaxTasks × child Budget.MaxTokens`. Its result
 includes wall-clock `duration_ms` for the batch and each child plus per-child
 usage, so a host can compare the parallel critical path with the sum of child
 work. `Config.OnTaskComplete` provides safe per-child progress telemetry; it
-may run concurrently and a callback panic cannot fail the research batch.
+may run concurrently and a callback panic cannot fail the research batch, and
+`Config.OnInference` forwards each child's provider attempts—with their cache
+attribution—into the host's metrics.
+
+Children are visible and stoppable individually. Each assignment registers with
+the parent session before it queues for a concurrency slot, so the client sees
+it immediately: `EventChildStart` announces it under the tool call that spawned
+it, the child's own tool calls, prose and refusals arrive on the same ordered
+stream tagged with `Event.Child`, and `EventChildDone` closes it with a stop
+cause and token totals including cache reads. `session.Children()` is the
+equivalent snapshot for a client that attaches mid-turn. Any event carrying
+`Child` is a sub-agent's work, not the parent's.
+
+## Specialists: N entry points, not N×M tools
+
+A specialist is a named sub-agent the parent calls as a single tool. It hides a
+focused system prompt and its own kit; the parent gets a written report, never
+the child's transcript. As a product grows capabilities, the parent's tool list
+stays the length of the specialist list, and each specialist's context stays on
+one job.
+
+```go
+authoring, err := specialists.New(specialists.Config{
+    Provider: provider,
+    Specialists: []specialists.Specialist{{
+        Name:    "author_function",
+        Purpose: "Write, test and save a Webhook Relay transformation function.",
+        // The one scope that gates advertising it: a session that cannot change
+        // functions is never offered the entry point.
+        Needs:   harness.Need(harness.DomainFunctions, harness.Change),
+        Ceiling: harness.NewGrant("authoring",
+            harness.Need(harness.DomainFunctions, harness.See|harness.Change|harness.Run),
+            harness.Need(harness.DomainDocs, harness.See),
+        ),
+        Kit:    functionKit, // host-assembled; contains no delegation tools
+        Prompt: func(g harness.Grant) string { return harness.BuildPrompt(...) },
+    }},
+})
+kit, _ := harness.NewKit(baseKit.Tools(), authoring.Tools())
+```
+
+The authority story does not move. A specialist's effective grant is
+`Ceiling ∩ the parent call's grant`, minus the `agents` domain — so a parent
+denial always wins, a specialist can never be a privilege escalation, and it
+cannot delegate again. The group re-applies that intersection as an innermost
+guard on every call the child makes, so an approval guard that widens a call
+cannot widen its way past the host's ceiling. Unlike the read-only research
+children in `subagents`, a specialist *may* mutate when both its ceiling and the
+parent's grant allow it — authoring a function has to write.
+
+Each run registers as a child of the parent session, so it appears on the event
+stream, shows up in `session.Children()`, and can be stopped on its own with
+`session.CancelChild(id)`.
+
+## Multimodal input
+
+A user message can carry images. `session.SendWith(text, attachments...)` is the
+interactive form; `Prompt.Attachments` is the durable one.
+
+```go
+shot := llm.Attachment{MediaType: "image/png", Data: png, Name: "delivery.png"}
+_ = session.SendWith("why did this delivery fail?", shot)
+```
+
+Attachments carry **bytes, never a URL**, and that is a security decision rather
+than a simplification: a URL would be fetched by the model provider, from its
+network, outside the harness's dialer and therefore outside the SSRF check that
+dialer exists to enforce. A host holding a URL fetches it through its own
+guarded path and attaches what came back.
+
+`llm.SupportedMediaTypes` is an allowlist (`image/jpeg`, `png`, `gif`, `webp`)
+rather than a pass-through, because a media type a provider does not understand
+is dropped silently — and an agent answering confidently about an image it never
+received is exactly the failure this harness exists to prevent. An unsupported
+or oversized attachment is rejected at `Submit`, before the prompt is durably
+admitted, so recovery cannot replay it into the same failure. Both providers put
+images before the text on the wire; the Anthropic path emits base64 image blocks
+and the OpenAI path a content-parts array, while a text-only turn keeps the
+plain-string wire form so the cached prefix stays byte-identical.
+
+`sessionstore` persists attachment bytes with the history and with the admitted
+prompt. That makes rows large, deliberately: a resumed conversation that
+silently lost its images would leave the agent reasoning about something it can
+no longer see.
 
 Keep live sessions in your authenticated conversation registry to expose human
 control. `session.CancelTurn()` interrupts the current model/tool context while
-preserving completed results. `session.Steer("use what is already done, but …")`
-cancels and queues the replacement instruction on that same conversation. A
-typical HTTP host maps those to `POST /conversations/{id}/cancel` and
+preserving completed results, and takes every running child with it.
+`session.CancelChild(id)` stops one sub-agent without ending the turn: it
+unwinds gracefully, keeps the tool results it already recorded, and returns a
+partial report flagged `stopped_by_user`, which the parent agent is told to
+treat as a human instruction rather than a failure to retry—so it decides
+whether to continue with the remaining evidence or come back to you.
+`session.Steer("use what is already done, but …")` cancels and queues the
+replacement instruction on that same conversation. A typical HTTP host maps
+those to `POST /conversations/{id}/cancel`,
+`DELETE /conversations/{id}/children/{child}` and
 `POST /conversations/{id}/steer`; authorization for the conversation ID must
 come from the caller, just like the Relay client.
 
@@ -525,6 +632,13 @@ the fingerprint is affinity, not a response cache. Track uncached input tokens
 beside the hit ratio: removing a round trip can lower the percentage while
 still reducing the absolute prompt work, latency and cost.
 
+Every successful `InferenceTrace` also records the content-free prefix hash,
+expected reusable tokens, attributed miss tokens, idle time, prefix/provider
+changes and an estimated miss cost when provider pricing is configured. The
+first request is `cold_start`; a never-seen system-and-tools hash is
+`new_prefix`; later requests are classified `cache_hit` or `cache_miss` with a
+1,024-token noise allowance. No prompt or response content enters these rows.
+
 ![Prompt cache workflow: a stable shared prefix branches into conversation-specific histories](docs/diagrams/prompt-cache-workflow.svg)
 
 ### Measured optimization result
@@ -565,7 +679,9 @@ harness.Record(func(ctx context.Context, t harness.Trace) {
 ```
 
 `Trace.Summary` is a clipped one-liner. `Call.Args` is deliberately **not** in
-the trace — redact before logging arguments.
+the trace — redact before logging arguments. `TurnID`, `CallID`, `Iteration`
+and provider `RequestID` connect session events, inference attempts and tool
+rows without becoming high-cardinality Prometheus labels.
 
 **Model latency.** The harness measures every provider attempt, including
 failed attempts that are retried. Streaming providers mark their first text,
@@ -583,7 +699,9 @@ embedding example. It buffers inference samples and writes them in the existing
 end-of-turn transaction, avoiding a database write between a model response and
 its tool calls. `sessions.Inferences(ctx, conversationID, 500)` returns recent
 samples; the session header holds aggregate sums for dashboard queries. TTFT is
-absent for non-streaming calls rather than being reported as zero.
+absent for non-streaming calls rather than being reported as zero. The same rows
+carry cache-miss attribution, so a dashboard can separate cold/new-prefix work
+from a genuine miss on a previously reusable prefix.
 
 ![Evaluation and observability workflow: model-in-the-loop grading and runtime telemetry share the same measurement seam](docs/diagrams/eval-observability-workflow.svg)
 
@@ -688,17 +806,17 @@ harness.Tool{
 | `workspace` | the in-memory file store, tools, and oversized-output spill manifests |
 | `memory` | tenant-scoped persistent facts/goals and semantic retrieval |
 | `subagents` | bounded concurrent child sessions behind the `agents:run` grant |
+| `specialists` | named sub-agents: one tool each, hiding a focused prompt and its own kit |
 | `playbooks` | loading runtime guides, progressive disclosure |
 | `observe` | Prometheus collectors and structured logging bridges |
 | `sessionstore` | resumable histories, inference telemetry, tool analytics and transcript reviews |
 | `sessionreview` | deterministic and optional tool-less model transcript review |
 | `evalkit`, `evals` | generic eval engine and Webhook Relay's in-memory eval environment |
-| `tools/relay` | Webhook Relay API tools |
 | `tools/codemode` | opt-in synchronous JavaScript orchestration over `Kit.Run` |
-| `tools/docs` | webhookrelay.com documentation, host-locked |
 | `tools/knowledge` | cached host-declared llms.txt catalogs and authorized child pages |
 | `tools/web` | Exa search, SSRF-guarded fetch |
-| `cmd/relayagent` | the CLI and reference host |
+| `examples/whr-agent` | the Webhook Relay agent: assembly, its `relay` and `docs` tool groups, SQLite-backed resumable conversations, and the `relayagent` CLI |
+| `cmd/relayagent` | four lines calling `examples/whr-agent/cli` |
 
 The root package imports neither `tools/...` nor `workspace`. What the agent can
 reach is assembled by the host, never assumed by the harness.
