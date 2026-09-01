@@ -130,10 +130,22 @@ func runCheck(argv []string) error {
 		fmt.Printf("%s %-22s %s\n", mark, label, detail)
 	}
 
-	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
+	switch {
+	case o.baseURL != "":
+		report(true, "model endpoint", fmt.Sprintf("%s serving %s", o.baseURL, o.model))
+	case os.Getenv("ANTHROPIC_API_KEY") != "":
 		report(true, "model credentials", "ANTHROPIC_API_KEY is set")
-	} else {
-		report(false, "model credentials", "ANTHROPIC_API_KEY is unset — set it, or run 'ant auth login'")
+	default:
+		report(false, "model credentials",
+			"ANTHROPIC_API_KEY is unset — set it, run 'ant auth login', or pass -base-url")
+	}
+	switch {
+	case os.Getenv("RELAY_KEY") != "" && os.Getenv("RELAY_SECRET") != "":
+		report(true, "account credentials", "RELAY_KEY and RELAY_SECRET are set")
+	case os.Getenv("RELAY_API_KEY") != "":
+		report(true, "account credentials", "RELAY_API_KEY is set")
+	default:
+		report(false, "account credentials", "set RELAY_KEY and RELAY_SECRET, or RELAY_API_KEY")
 	}
 	if os.Getenv("EXA_API_KEY") != "" {
 		report(true, "web search", "EXA_API_KEY is set")
@@ -146,6 +158,7 @@ func runCheck(argv []string) error {
 		report(false, "wiring", err.Error())
 		return err
 	}
+	report(true, "model", a.Model())
 	report(true, "grant", a.Grant().String())
 	report(true, "tools", fmt.Sprintf("%d registered, %d usable by this grant",
 		len(a.Kit().Tools()), len(a.Kit().Available(a.Grant()))))
@@ -172,6 +185,12 @@ func runCheck(argv []string) error {
 	out := a.Kit().Run(ctx, harness.Call{Tool: "relay_account", Grant: a.Grant()})
 	if out.Failed {
 		report(false, "Webhook Relay API", out.Body)
+		if strings.Contains(out.Label, "not authenticated") {
+			fmt.Println("\n  The credentials were not accepted. A key or secret that is " +
+				"truncated\n  or wrong produces exactly this: the API serves the dashboard " +
+				"page rather\n  than refusing. Check both values are complete at " +
+				"https://my.webhookrelay.com/tokens.")
+		}
 		return fmt.Errorf("could not reach the Webhook Relay API")
 	}
 	report(true, "Webhook Relay API", out.Label)

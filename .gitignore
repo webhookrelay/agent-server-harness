@@ -4,3 +4,10 @@ eval-report*.json
 # Local conversation stores written by `relayagent -db`. They hold full
 # transcripts, the same reason eval reports are excluded.
 *.db
+
+# Real account credentials. .env is committed and points only at the lab;
+# anything that authenticates against a customer account goes here.
+.env.local
+
+# Built binaries.
+bin/

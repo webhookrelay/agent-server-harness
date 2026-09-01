@@ -25,7 +25,9 @@ import (
 	harness "github.com/webhookrelay/agent-server-harness"
 	whragent "github.com/webhookrelay/agent-server-harness/examples/whr-agent"
 	"github.com/webhookrelay/agent-server-harness/examples/whr-agent/relay"
+	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/llm/anthropicprov"
+	"github.com/webhookrelay/agent-server-harness/llm/openaiprov"
 	"github.com/webhookrelay/agent-server-harness/playbooks"
 	"github.com/webhookrelay/agent-server-harness/sessionstore"
 	knowledgetools "github.com/webhookrelay/agent-server-harness/tools/knowledge"
@@ -50,12 +52,23 @@ Grants, from least to most powerful:
   assistant   configure routing, write and test functions; deletes nothing
   custodian   everything, including deletion
 
-Environment:
-  RELAY_API_KEY      required — a Webhook Relay API key (my.webhookrelay.com/tokens)
-  ANTHROPIC_API_KEY  required unless an "ant auth login" profile is present
-  EXA_API_KEY        optional — without it, web search and research are not offered at all
-  PLAYBOOKS_DIR      optional — a checkout of github.com/webhookrelay/skills
-  RELAYAGENT_DB      optional — default for -db, the SQLite file conversations resume from
+Account credentials (one of these):
+  RELAY_KEY + RELAY_SECRET   a Webhook Relay key pair
+  RELAY_API_KEY              a single Webhook Relay API token
+                             both from my.webhookrelay.com/tokens
+
+Model — Anthropic by default, any OpenAI-compatible endpoint with -base-url:
+  ANTHROPIC_API_KEY  used when no -base-url is given
+  LLM_BASE_URL       default for -base-url, e.g. http://100.89.187.17/v1
+  LLM_MODEL          default for -model
+  LLM_TOKEN          bearer token for that endpoint
+                     EVAL_LLM_* is accepted for all three, so "source .env"
+                     is enough to point the CLI at the lab endpoint
+
+Optional:
+  EXA_API_KEY        without it, web search and research are not offered at all
+  PLAYBOOKS_DIR      a checkout of github.com/webhookrelay/skills
+  RELAYAGENT_DB      default for -db, the SQLite file conversations resume from
 
 Run "relayagent <command> -h" for a command's flags.
 
@@ -64,6 +77,7 @@ Examples:
   relayagent chat -grant assistant -playbooks ../skills
   relayagent chat -db relay.db                  # conversation survives a restart
   relayagent chat -db relay.db -resume          # pick the last one back up
+  relayagent chat -base-url http://100.89.187.17/v1 -model qwen3.8-flash-next
   relayagent ask -file order.json "write a function turning this into a Slack message"
   relayagent tools -grant advisor
   relayagent serve -addr :8099
@@ -122,6 +136,7 @@ type options struct {
 	timeout     time.Duration
 	contextSize int
 	identity    string
+	baseURL     string
 	db          string
 	session     string
 	resume      bool
@@ -129,8 +144,12 @@ type options struct {
 
 func (o *options) bind(fs *flag.FlagSet) {
 	fs.StringVar(&o.grant, "grant", "assistant", "what the session may do: advisor, assistant or custodian")
-	fs.StringVar(&o.model, "model", "claude-opus-5", "model id")
-	fs.StringVar(&o.effort, "effort", "high", "reasoning effort: low, medium, high, xhigh or max")
+	fs.StringVar(&o.model, "model", envOr("claude-opus-5", "LLM_MODEL", "EVAL_LLM_MODEL"), "model id")
+	fs.StringVar(&o.baseURL, "base-url", envOr("", "LLM_BASE_URL", "EVAL_LLM_BASE_URL"),
+		"OpenAI-compatible API root, e.g. http://host/v1; empty uses Anthropic")
+	fs.StringVar(&o.effort, "effort", "", "reasoning `effort`; empty uses the provider's own default. "+
+		"The accepted values are the endpoint's, not ours — Anthropic takes low/medium/high/xhigh/max, "+
+		"a self-hosted server takes whatever it was built with")
 	fs.StringVar(&o.playbooks, "playbooks", os.Getenv("PLAYBOOKS_DIR"), "path to a playbooks (skills) checkout")
 	fs.Var(&o.files, "file", "seed a local file into the agent's workspace as `path[:as]` (repeatable)")
 	fs.BoolVar(&o.destructive, "destructive", false, "register the deleting tools (still needs -grant custodian)")
@@ -159,6 +178,7 @@ type host struct {
 	store     *sessionstore.Store
 	sessionID string
 	logger    *slog.Logger
+	console   *consoleWriter
 	options   *options
 }
 
@@ -182,7 +202,12 @@ func (o *options) buildWith(knowledge *knowledgetools.Catalog) (*host, error) {
 	if o.verbose {
 		logLevel = slog.LevelInfo
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel}))
+	// The logger and the chat renderer write to the same terminal, and the
+	// renderer parks a spinner on the current line. Routing log output through
+	// the renderer lets it erase that line first; without it a warning lands
+	// mid-spinner and both are unreadable.
+	console := newConsoleWriter(os.Stderr)
+	logger := slog.New(slog.NewTextHandler(console, &slog.HandlerOptions{Level: logLevel}))
 
 	// Which conversation this is comes first, so a contradictory pair of flags
 	// is reported as such rather than behind whatever else happens to be unset.
@@ -219,23 +244,18 @@ func (o *options) buildWith(knowledge *knowledgetools.Catalog) (*host, error) {
 		files[name] = content
 	}
 
-	apiKey := os.Getenv("RELAY_API_KEY")
-	if apiKey == "" {
-		return nil, errors.New("RELAY_API_KEY is not set — create one at https://my.webhookrelay.com/tokens")
-	}
-	api, err := webhookrelay.NewWithAPIKey(apiKey,
-		webhookrelay.WithUserAgent("relayagent/1.0"),
-		webhookrelay.WithHTTPClient(&http.Client{Timeout: relay.DefaultHTTPTimeout}),
-	)
+	api, err := relayClient()
 	if err != nil {
-		return nil, fmt.Errorf("building the Webhook Relay client: %w", err)
+		return nil, err
+	}
+	provider, err := o.provider()
+	if err != nil {
+		return nil, err
 	}
 
 	agent, err := whragent.New(whragent.Config{
-		API: api,
-		Provider: anthropicprov.New(anthropicprov.Config{
-			Model: o.model, Effort: o.effort, Timeout: o.timeout, ContextTokens: o.contextSize,
-		}),
+		API:           api,
+		Provider:      provider,
 		Grant:         grant,
 		Destructive:   o.destructive,
 		Playbooks:     guides,
@@ -253,7 +273,10 @@ func (o *options) buildWith(knowledge *knowledgetools.Catalog) (*host, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &host{Agent: agent, store: store, sessionID: sessionID, logger: logger, options: o}, nil
+	return &host{
+		Agent: agent, store: store, sessionID: sessionID,
+		logger: logger, console: console, options: o,
+	}, nil
 }
 
 // conversation opens the store and works out which conversation to continue.
@@ -285,6 +308,86 @@ func (o *options) conversation() (*sessionstore.Store, string, error) {
 		return store, recent[0].ID, nil
 	}
 	return store, o.session, nil
+}
+
+// relayClient builds the tenant-scoped Webhook Relay client. This is the only
+// thing binding the agent to an account, and in a real backend it would come
+// from the authenticated caller rather than the process environment.
+//
+// Both credential forms the product issues are accepted: a key/secret pair,
+// and a single API token. A half-set pair is an error rather than a silent
+// fall-through to the token, because the resulting 401 mid-conversation is a
+// far worse way to find out.
+func relayClient() (*webhookrelay.API, error) {
+	opts := []webhookrelay.Option{
+		webhookrelay.WithUserAgent("relayagent/1.0"),
+		webhookrelay.WithHTTPClient(&http.Client{Timeout: relay.DefaultHTTPTimeout}),
+	}
+	key, secret := os.Getenv("RELAY_KEY"), os.Getenv("RELAY_SECRET")
+	switch {
+	case key != "" && secret != "":
+		api, err := webhookrelay.New(key, secret, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("building the Webhook Relay client: %w", err)
+		}
+		return api, nil
+	case key != "" || secret != "":
+		return nil, errors.New(
+			"RELAY_KEY and RELAY_SECRET must both be set — one on its own cannot authenticate")
+	case os.Getenv("RELAY_API_KEY") != "":
+		api, err := webhookrelay.NewWithAPIKey(os.Getenv("RELAY_API_KEY"), opts...)
+		if err != nil {
+			return nil, fmt.Errorf("building the Webhook Relay client: %w", err)
+		}
+		return api, nil
+	}
+	return nil, errors.New("no Webhook Relay credentials: set RELAY_KEY and RELAY_SECRET, " +
+		"or RELAY_API_KEY — both come from https://my.webhookrelay.com/tokens")
+}
+
+// provider picks the inference boundary. A base URL means an OpenAI-compatible
+// endpoint — a local or self-hosted model — and its absence means Anthropic.
+// Selecting on a URL rather than a -provider name keeps the two in step: there
+// is no way to name one and configure the other.
+//
+// Reasoning effort is deliberately not defaulted across both. The names are
+// each server's own — a vLLM deployment rejected "high" outright, offering
+// xhigh, medium and low — so an unset -effort is forwarded as unset and the
+// endpoint applies whatever it considers normal. Only the Anthropic path keeps
+// a default, because there the vocabulary is known.
+func (o *options) provider() (llm.Provider, error) {
+	if o.baseURL == "" {
+		effort := o.effort
+		if effort == "" {
+			effort = "high"
+		}
+		return anthropicprov.New(anthropicprov.Config{
+			Model: o.model, Effort: effort, Timeout: o.timeout, ContextTokens: o.contextSize,
+		}), nil
+	}
+	if o.model == "" {
+		return nil, errors.New("-base-url needs -model (or LLM_MODEL): the endpoint routes by model name")
+	}
+	return openaiprov.New(openaiprov.Config{
+		BaseURL:         o.baseURL,
+		APIKey:          envOr("", "LLM_TOKEN", "EVAL_LLM_TOKEN"),
+		Model:           o.model,
+		ReasoningEffort: o.effort,
+		ContextTokens:   o.contextSize,
+		Timeout:         o.timeout,
+	}), nil
+}
+
+// envOr returns the first environment variable that is set. The EVAL_LLM_*
+// names are accepted so `source .env` — the lab endpoint the evals already use
+// — is enough to point the CLI at a local model.
+func envOr(fallback string, names ...string) string {
+	for _, name := range names {
+		if value := os.Getenv(name); value != "" {
+			return value
+		}
+	}
+	return fallback
 }
 
 // readSeed reads a -file spec, "path" or "path:as", and returns the name the

@@ -7,6 +7,7 @@
 package relay
 
 import (
+	"strings"
 	"time"
 
 	webhookrelay "github.com/webhookrelay/webhookrelay-go"
@@ -72,8 +73,25 @@ func drop(d harness.Domain) harness.Scope   { return harness.Need(d, harness.Dro
 // failed renders an SDK error as something the model can act on, rather than a
 // Go error string it will read out to the user verbatim.
 func failed(action string, err error) harness.Output {
+	if unauthenticated(err) {
+		// An unauthenticated request to the API is answered with the dashboard
+		// page, so the SDK surfaces a JSON parse error rather than a 401. Left
+		// alone it reads as a missing resource, and the agent goes hunting for
+		// something that was never the problem.
+		return harness.Problem(
+			"Could not %s: the API returned a web page instead of data, which means the "+
+				"request was not authenticated. This is a host configuration problem, not "+
+				"something you can fix by calling another tool — report it and stop.", action).
+			As("%s failed: not authenticated", action)
+	}
 	return harness.Problem(
 		"Could not %s: %v. If you passed a name or ID, list the resource first and "+
 			"check it exists.", action, err).
 		As("%s failed", action)
+}
+
+// unauthenticated spots the HTML dashboard body. Matching on the parse error is
+// unpleasant, but the alternative is telling the model to go and list things.
+func unauthenticated(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "invalid character '<'")
 }

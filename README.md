@@ -103,14 +103,26 @@ calling convention, not the authority.
 ```bash
 go install github.com/webhookrelay/agent-server-harness/cmd/relayagent@latest
 
-export RELAY_API_KEY=sk-...            # my.webhookrelay.com/tokens
+export RELAY_KEY=... RELAY_SECRET=...  # my.webhookrelay.com/tokens
 export ANTHROPIC_API_KEY=sk-ant-...    # or: ant auth login
 export EXA_API_KEY=...                 # optional — enables web search
 export PLAYBOOKS_DIR=../skills         # optional — github.com/webhookrelay/skills
 
 relayagent check     # verifies everything; makes no model call, costs nothing
 relayagent ask "which of my buckets have failing deliveries?"
+relayagent chat -db relay.db           # a conversation that survives a restart
 ```
+
+Any OpenAI-compatible endpoint works instead of Anthropic — a local or
+self-hosted model needs no code change, just a base URL:
+
+```bash
+relayagent chat -base-url http://10.0.0.4/v1 -model qwen3.8-flash-next
+```
+
+The agent, its Webhook Relay tools and this CLI all live in
+[`examples/whr-agent`](examples/whr-agent/); `cmd/relayagent` is four lines
+calling into it.
 
 `check` reports each piece separately, so a missing key names itself rather than
 surfacing as a failure mid-conversation:
@@ -728,8 +740,8 @@ Sessions are independent; the provider is safe to share. Add your own semaphore
 if you want a process-wide ceiling — the harness does not impose one.
 
 **`serve` is a reference host, not a production service.** It has no
-authentication and every request uses the same `RELAY_API_KEY`. Copy `build()`,
-not the server.
+authentication and every request uses the same account credentials. Copy
+`whragent.New`, not the server.
 
 ## Security
 

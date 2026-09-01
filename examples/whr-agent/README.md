@@ -92,6 +92,17 @@ There is no separate function-log stream. The Webhook Relay API does not
 expose one, and inventing a tool that pretends otherwise would produce an
 agent confidently reporting logs it never read.
 
+## Credentials
+
+`RELAY_KEY` + `RELAY_SECRET` is the key pair; `RELAY_API_KEY` is the
+single-token form. Half a pair is refused rather than quietly falling through
+to the token, because the alternative is finding out via a 401 in the middle of
+a conversation.
+
+The key is the tenancy boundary. It reaches the tools through the client
+closure and never appears in a tool parameter, so no id a model invents can
+point one at another account.
+
 ## Grants
 
 | Grant | Can |
@@ -118,18 +129,77 @@ pool, same logging, same transactions.
 
 ## The CLI
 
+Build it once, then talk to it:
+
 ```bash
-export RELAY_API_KEY=...        # my.webhookrelay.com/tokens
+go build -o bin/relayagent ./cmd/relayagent
+
+export RELAY_KEY=...            # my.webhookrelay.com/tokens
+export RELAY_SECRET=...
+
+# Anthropic by default:
 export ANTHROPIC_API_KEY=...
 
-go run ./cmd/relayagent check                      # verify wiring; no model call
-go run ./cmd/relayagent tools -full                # what the agent can reach
-go run ./cmd/relayagent ask "which buckets have failing deliveries?"
-go run ./cmd/relayagent chat -db relay.db          # conversation survives a restart
-go run ./cmd/relayagent chat -db relay.db -resume  # pick the last one back up
-go run ./cmd/relayagent sessions -db relay.db      # what happened, and when
-go run ./cmd/relayagent serve -addr :8099          # HTTP with an SSE event stream
+# …or any OpenAI-compatible endpoint, with no code change:
+export LLM_BASE_URL="http://100.89.187.17/v1"
+export LLM_MODEL="qwen3.8-flash-next"
+export LLM_TOKEN="..."
+
+./bin/relayagent check                      # verify wiring; no model call, costs nothing
+./bin/relayagent chat -db relay.db          # the conversation survives a restart
 ```
+
+`EVAL_LLM_BASE_URL`, `EVAL_LLM_MODEL` and `EVAL_LLM_TOKEN` are accepted for the
+same three, so `source .env` is enough to point the CLI at the same lab
+endpoint the evals use. `-base-url` and `-model` override either.
+
+The rest:
+
+```bash
+./bin/relayagent tools -full                # what the agent can reach
+./bin/relayagent ask "which buckets have failing deliveries?"
+./bin/relayagent chat -db relay.db -resume  # pick the last conversation back up
+./bin/relayagent sessions -db relay.db      # what happened, and when
+./bin/relayagent serve -addr :8099          # HTTP with an SSE event stream
+```
+
+### The chat view
+
+```
+  ╭───────────────────────────────────────────────────────────────────────╮
+  │ ◆ Webhook Relay agent                                                 │
+  │ openai-compat/qwen3.8-flash-next · assistant · 27 tools · 0 playbooks  │
+  │ 4f2a91c8 · relay.db                                                   │
+  │ /help for commands · Ctrl-D to leave                                  │
+  ╰───────────────────────────────────────────────────────────────────────╯
+
+▌ why did stripe stop reaching my server?
+
+  ● relay_delivery_log
+  └ 4 of 128 deliveries  0.9s
+  ⇣ child-1 read Stripe's signature docs   /stop child-1
+      ● child-1 web_read
+      └ read stripe.com/docs/webhooks  1.2s
+  ⇡ child-1 complete · 8.2k in / 240 out · 48% cached
+  ● relay_delivery
+  └ delivery 9f2 failed: 401  0.3s
+
+  Stripe is reaching you — your server is rejecting it. All four failures
+  are 401s, and the signature header never arrives.
+
+  complete · 4 steps · 4 tool calls · 24.1k in / 890 out · 47% cached
+```
+
+Prose streams token by token; a spinner names what is running now. Sub-agents
+are indented and tagged with the id you pass to `/stop`. Colour is dropped
+automatically when the output is not a terminal, and `-plain` or `NO_COLOR`
+turns it off explicitly.
+
+This is line-based ANSI on the normal screen buffer rather than a full-screen
+TUI, and that is deliberate: the console has to stay usable *while* the agent
+works, and an alternate-screen viewport that owned the keyboard would take that
+away. Staying on the normal buffer also leaves the transcript in the terminal's
+own scrollback, greppable and pipeable.
 
 `sessions` reads the database and nothing else — no API key, no model call —
 so an operator can inspect what happened on a machine holding no credentials.

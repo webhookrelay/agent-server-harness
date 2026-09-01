@@ -268,6 +268,9 @@ func New(cfg Config) (*Agent, error) {
 	}, nil
 }
 
+// Model names the provider and model answering, for a header or a log line.
+func (a *Agent) Model() string { return a.provider.Name() }
+
 // Kit is what the agent can reach. A host renders this to show capabilities.
 func (a *Agent) Kit() *harness.Kit { return a.kit }
 

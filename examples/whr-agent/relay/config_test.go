@@ -47,3 +47,20 @@ func TestEmptyFunctionConfigExplainsTheSymptom(t *testing.T) {
 	require.False(t, out.Failed)
 	require.Contains(t, out.Body, "cfg.get()")
 }
+
+// An unauthenticated request is answered with the dashboard page, so the SDK
+// reports a JSON parse error rather than a 401. Read literally that looks like
+// a missing resource, and the agent goes hunting for something that was never
+// the problem — a wasted turn, and a wrong explanation to the user.
+func TestAnUnauthenticatedResponseIsNotReportedAsAMissingResource(t *testing.T) {
+	api := fakeAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><title>Webhook-Relay</title></html>`))
+	})
+
+	out := invoke(t, listFunctionConfig(api), `{"function_id":"fn-1"}`)
+	require.True(t, out.Failed)
+	require.Contains(t, out.Body, "was not authenticated")
+	require.Contains(t, out.Label, "not authenticated")
+	require.NotContains(t, out.Body, "list the resource first")
+}
