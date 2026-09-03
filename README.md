@@ -838,6 +838,7 @@ harness.Tool{
 | `tools/codemode` | opt-in synchronous JavaScript orchestration over `Kit.Run` |
 | `tools/knowledge` | cached host-declared llms.txt catalogs and authorized child pages |
 | `tools/web` | Exa search, SSRF-guarded fetch |
+| `tools/wait` | a bounded `wait` tool so the agent can pause and look again (opt-in `clock:run`) |
 | `examples/whr-agent` | the Webhook Relay agent: assembly, its `relay` and `docs` tool groups, SQLite-backed resumable conversations, and the `relayagent` CLI |
 | `cmd/relayagent` | four lines calling `examples/whr-agent/cli` |
 

@@ -298,6 +298,7 @@ the generic conformance suites — run `KitSuite` against any new assembly, and
 | `playbooks/` | loading `SKILL.md` guides for the **running agent** |
 | `tools/knowledge`, `tools/web`, `tools/fs` | product-agnostic capability groups — knowledge follows cached host-authorized catalogs; `tools/fs` is a virtual filesystem over an `afero.Fs` the host constructs (in-memory, jailed dir, or read-only) |
 | `tools/codemode` | one JS program, many tool calls: goja over `Kit.Run`, catalog hidden by grant, `code_docs` for progressive disclosure — see the §2 exception |
+| `tools/wait` | a bounded pause (`wait` tool, `clock:run`): the polling primitive for things that change on their own timetable; opt-in like code mode, cancelled with the turn |
 | `examples/` | complete agents built on the harness; product knowledge lives here, never in the core |
 | `examples/whr-agent/` | the Webhook Relay agent: `New` is the assembly a backend copies, `relay/` and `docs/` are its two product tool groups, `cli/` is the terminal front end, `sqlite.go` gives it resumable conversations |
 | `cmd/relayagent/` | four lines calling `examples/whr-agent/cli` |
