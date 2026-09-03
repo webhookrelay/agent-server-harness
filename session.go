@@ -80,6 +80,12 @@ type Setup struct {
 	Kit      *Kit
 	// Grant is what this session may do. Build the prompt from the same grant.
 	Grant Grant
+	// Askable is what the session could do with a per-call approval (an
+	// AskCall guard in the kit). Tools it covers are offered to the model even
+	// though the grant refuses them, so the model can ask; authorization still
+	// runs against Grant, which is what makes the guard fire. Zero means no
+	// asking: the model only sees what the grant permits.
+	Askable Grant
 	// Prompt is the system prompt. Build it with BuildPrompt.
 	Prompt string
 	// Logger is optional; slog.Default() is used when nil.
@@ -600,7 +606,7 @@ const stepLimitNotice = "You have reached the final step for this turn; tools ar
 // The second return reports whether the model delivered its own wrap-up after
 // exhausting the step budget.
 func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, bool) {
-	tools := toolDefs(s.setup.Kit.Available(s.grant))
+	tools := toolDefs(s.setup.Kit.Available(s.grant.Plus(s.setup.Askable.Scopes()...)))
 	recoveredOverflow := false
 
 	for iteration := 1; ; iteration++ {

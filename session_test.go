@@ -848,3 +848,21 @@ func TestAnUnsendableAttachmentIsNeverAdmitted(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "is empty")
 }
+
+// A tool the grant refuses but an approval could unlock must be offered to
+// the model: it cannot ask for something it has never been shown.
+func TestAskableToolsAreOfferedToTheModel(t *testing.T) {
+	k := mustKit(t, writer, eraser)
+	prov := &fakeProvider{}
+	runTurn(t, Setup{Provider: prov, Kit: k, Grant: Assistant, Askable: Custodian, Prompt: "p", Logger: quietLogger()}, DefaultBudget(), "hi")
+	if !advertises(prov.seen[0], "eraser") {
+		t.Fatal("askable deleting tool was not offered to the model")
+	}
+
+	// Without Askable it stays hidden.
+	prov2 := &fakeProvider{}
+	runTurn(t, Setup{Provider: prov2, Kit: k, Grant: Assistant, Prompt: "p", Logger: quietLogger()}, DefaultBudget(), "hi")
+	if advertises(prov2.seen[0], "eraser") {
+		t.Fatal("a tool the grant refuses must not be offered without an askable grant")
+	}
+}
