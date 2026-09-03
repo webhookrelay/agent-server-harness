@@ -248,14 +248,37 @@ type Store struct {
 	Log observe.Logger
 }
 
+// Models lists the gorm models the store persists, for a host that owns its
+// schema and runs one AutoMigrate for every table in the process. Pass them
+// straight to db.AutoMigrate alongside the host's own models, then build the
+// store with Attach.
+func Models() []any {
+	return []any{
+		&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}, &InferenceRecord{},
+		&ReviewRecord{}, &FindingRecord{}, &PromptRecord{},
+	}
+}
+
 // New wraps an existing *gorm.DB — the nicest handoff for a backend that
 // already has one — and automigrates the storage tables.
 func New(db *gorm.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("sessionstore: db is nil")
 	}
-	if err := db.AutoMigrate(&SessionRecord{}, &MessageRecord{}, &ToolCallRecord{}, &InferenceRecord{}, &ReviewRecord{}, &FindingRecord{}, &PromptRecord{}); err != nil {
+	if err := db.AutoMigrate(Models()...); err != nil {
 		return nil, fmt.Errorf("sessionstore: automigrate: %w", err)
+	}
+	return Attach(db)
+}
+
+// Attach wraps an existing *gorm.DB without touching the schema. It is for
+// hosts where exactly one process may run migrations (a backend with several
+// API replicas and a dedicated migrator, say): that process migrates Models,
+// every other process attaches. Nothing is verified up front — a missing
+// table surfaces on first use, as it would for any of the host's own tables.
+func Attach(db *gorm.DB) (*Store, error) {
+	if db == nil {
+		return nil, fmt.Errorf("sessionstore: db is nil")
 	}
 	return &Store{db: db, Log: observe.NopLogger()}, nil
 }

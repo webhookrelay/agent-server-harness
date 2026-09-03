@@ -67,12 +67,28 @@ func Load(root string) (*Set, error) {
 	if root == "" {
 		return nil, errors.New("playbooks: root is empty")
 	}
-	base := root
-	if info, err := os.Stat(filepath.Join(root, "skills")); err == nil && info.IsDir() {
-		base = filepath.Join(root, "skills")
+	set, err := LoadFS(os.DirFS(root))
+	if err != nil {
+		return nil, fmt.Errorf("playbooks: reading %s: %w", root, err)
+	}
+	return set, nil
+}
+
+// LoadFS reads playbooks from any fs.FS, for a host that ships them inside its
+// binary with go:embed rather than pointing at a checkout on disk — a
+// container image has no ../skills to load from. The layout rules are the
+// same as Load: the root may hold a "skills" directory or the playbook
+// folders directly.
+func LoadFS(fsys fs.FS) (*Set, error) {
+	if fsys == nil {
+		return nil, errors.New("playbooks: filesystem is nil")
+	}
+	base := "."
+	if info, err := fs.Stat(fsys, "skills"); err == nil && info.IsDir() {
+		base = "skills"
 	}
 
-	dirs, err := os.ReadDir(base)
+	dirs, err := fs.ReadDir(fsys, base)
 	if err != nil {
 		return nil, fmt.Errorf("playbooks: reading %s: %w", base, err)
 	}
@@ -84,7 +100,7 @@ func Load(root string) (*Set, error) {
 		if !dir.IsDir() || strings.HasPrefix(dir.Name(), ".") || strings.HasPrefix(dir.Name(), "_") {
 			continue
 		}
-		entry, err := loadOne(filepath.Join(base, dir.Name()), dir.Name())
+		entry, err := loadOne(fsys, path.Join(base, dir.Name()), dir.Name())
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue // a directory without SKILL.md is not a playbook
@@ -141,8 +157,8 @@ func (s *Set) Names() []string {
 	return out
 }
 
-func loadOne(dir, name string) (*Entry, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+func loadOne(fsys fs.FS, dir, name string) (*Entry, error) {
+	raw, err := fs.ReadFile(fsys, path.Join(dir, "SKILL.md"))
 	if err != nil {
 		return nil, err
 	}
@@ -163,26 +179,26 @@ func loadOne(dir, name string) (*Entry, error) {
 		entry.Name = meta.Name
 	}
 
-	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
-		rel, relErr := filepath.Rel(dir, p)
-		if relErr != nil || rel == "SKILL.md" {
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, dir), "/")
+		if rel == "" || rel == "SKILL.md" {
 			return nil
 		}
 		info, infoErr := d.Info()
 		if infoErr != nil || info.Size() > MaxFileBytes {
 			return nil
 		}
-		content, readErr := os.ReadFile(p)
+		content, readErr := fs.ReadFile(fsys, p)
 		if readErr != nil {
 			return nil
 		}
-		entry.Files[filepath.ToSlash(rel)] = string(content)
+		entry.Files[rel] = string(content)
 		return nil
 	})
 	if err != nil {

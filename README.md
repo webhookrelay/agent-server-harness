@@ -319,6 +319,17 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
+Three seams exist for a backend whose shape differs from the example above:
+
+- `sessionstore.Attach(db)` with `sessionstore.Models()` for a host that owns
+  its schema. One process migrates every table, the API replicas attach; `New`
+  keeps automigrating for hosts without a migrator.
+- `playbooks.LoadFS(fsys)` for playbooks shipped inside the binary with
+  `go:embed`, since a container image has no `../skills` checkout to point at.
+- `harness.Schema(raw)` for tools bridged from a system that already describes
+  them — an MCP server's `tools/list`, say. The JSON Schema goes to the model
+  verbatim and `Fields()` reads the properties back out for help output.
+
 `Admissions` persists a prompt as `accepted` before `Submit` returns, changes it
 to `running` when the session begins, and settles it with the turn outcome.
 Submitting the same id and text is a no-op; reusing the id for different text is
