@@ -356,3 +356,31 @@ func TestCallGrantRidesTheContext(t *testing.T) {
 		t.Fatal("a bare context claimed to carry a grant")
 	}
 }
+
+// AskCall hands the host the whole call, so it can name what is about to be
+// deleted, and its denial reason reaches the model as written.
+func TestAskCallSeesTheCallAndPassesTheReasonThrough(t *testing.T) {
+	var seen Call
+	k := mustKit(t, eraser).Guarded(
+		AskCall(func(_ context.Context, call Call, missing Scope) (bool, string) {
+			seen = call
+			return false, "Nobody answered within five minutes; ask the user whether to try again."
+		}))
+
+	out := k.Run(context.Background(), Call{Tool: "eraser", Args: json.RawMessage(`{"id":"x1"}`), Grant: Advisor, CallID: "call-9"})
+	if seen.CallID != "call-9" || string(seen.Args) != `{"id":"x1"}` {
+		t.Fatalf("guard did not see the call: %+v", seen)
+	}
+	if !out.Refused || out.Missing != Need(DomainRouting, Drop) {
+		t.Fatalf("denial was not a refusal with the missing scope: %+v", out)
+	}
+	if !strings.Contains(out.Body, "Nobody answered within five minutes") || strings.Contains(out.Body, "The user said") {
+		t.Errorf("reason should pass through verbatim, got %q", out.Body)
+	}
+
+	approved := mustKit(t, eraser).Guarded(
+		AskCall(func(context.Context, Call, Scope) (bool, string) { return true, "" }))
+	if out := approved.Run(context.Background(), Call{Tool: "eraser", Grant: Advisor}); out.Refused {
+		t.Fatal("approved call was still refused")
+	}
+}

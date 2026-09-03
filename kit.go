@@ -195,13 +195,26 @@ func Refusal(tool string, missing Scope, feedback string) Output {
 			"have done. Do not look for another tool that achieves the same thing.",
 		tool, missing.describe())
 	if feedback != "" {
-		body = fmt.Sprintf(
-			"%s was not approved. The user said: %q. Take that into account — "+
-				"adjust your approach or ask a clarifying question rather than "+
-				"retrying the same call.", tool, feedback)
+		return Denied(tool, missing, fmt.Sprintf("The user said: %q. Take that into account — "+
+			"adjust your approach or ask a clarifying question rather than "+
+			"retrying the same call.", feedback))
 	}
 	return Output{
 		Body:    body,
+		Failed:  true,
+		Refused: true,
+		Missing: missing,
+		Label:   fmt.Sprintf("refused: needs %s", missing),
+	}
+}
+
+// Denied builds the output for a call a human (or the host on their behalf)
+// turned down after being asked. Reason is a complete explanation for the
+// model and is passed through as written. It is still a refusal: same
+// Missing, same event, so the host keeps its approval affordances.
+func Denied(tool string, missing Scope, reason string) Output {
+	return Output{
+		Body:    fmt.Sprintf("%s was not approved. %s", tool, reason),
 		Failed:  true,
 		Refused: true,
 		Missing: missing,
@@ -336,16 +349,33 @@ func Record(fn func(ctx context.Context, t Trace)) Guard {
 // The widened grant lives only for this call. Session.Widen is the counterpart
 // for a decision that should last the rest of the conversation.
 func AskFirst(decide func(ctx context.Context, tool string, missing Scope) (approve bool, feedback string)) Guard {
+	return AskCall(func(ctx context.Context, call Call, missing Scope) (bool, string) {
+		approve, feedback := decide(ctx, call.Tool, missing)
+		if !approve && feedback != "" {
+			feedback = fmt.Sprintf("The user said: %q. Take that into account — adjust your "+
+				"approach or ask a clarifying question rather than retrying the same call.", feedback)
+		}
+		return approve, feedback
+	})
+}
+
+// AskCall is AskFirst for a host that needs the whole call to ask well: the
+// call id to correlate the question with the tool_call event it already
+// showed, and the arguments to say what exactly is about to be deleted. The
+// reason returned on denial goes to the model verbatim (see Denied), so the
+// host phrases it — "the user declined", "nobody answered within five
+// minutes" — rather than having it quoted as the user's words.
+func AskCall(decide func(ctx context.Context, call Call, missing Scope) (approve bool, reason string)) Guard {
 	return func(next Runner) Runner {
 		return func(ctx context.Context, call Call) Output {
 			if missing := call.Grant.Shortfall(call.Needs); missing != 0 {
 				short := Scope{Domain: call.Needs.Domain, Access: missing}
-				approve, feedback := decide(ctx, call.Tool, short)
+				approve, reason := decide(ctx, call, short)
 				switch {
 				case approve:
 					call.Grant = call.Grant.Plus(short)
-				case feedback != "":
-					return Refusal(call.Tool, short, feedback)
+				case reason != "":
+					return Denied(call.Tool, short, reason)
 				}
 			}
 			return next(ctx, call)

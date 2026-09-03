@@ -18,6 +18,12 @@ type Brief struct {
 	// what the agent may do; a mismatch produces an agent that promises things
 	// the kit will refuse.
 	Grant Grant
+	// Askable is what the session could additionally do with the user's
+	// explicit approval: the host installs an AskCall guard and the ceiling it
+	// allows goes here. The prompt then tells the agent to call such tools
+	// when the user asks for the effect, and that the user will be asked to
+	// confirm before the call runs. Leave it zero when there is no asking.
+	Askable Grant
 	// Playbooks are advertised by name and summary only.
 	Playbooks []Playbook
 	// Workspace, when true, tells the agent it has a scratch space.
@@ -132,7 +138,7 @@ func BuildPrompt(b Brief) string {
 	}
 
 	out.WriteString("\n\n")
-	out.WriteString(describeGrant(b.Grant))
+	out.WriteString(describeGrant(b.Grant, b.Askable))
 
 	if len(b.Playbooks) > 0 {
 		out.WriteString("\n\n## Playbooks\n\n")
@@ -158,7 +164,7 @@ func BuildPrompt(b Brief) string {
 // describeGrant states the session's limits in prose, derived from the grant
 // itself rather than written per role. A grant a host assembles by hand gets an
 // accurate description for free, and the prompt cannot drift from the kit.
-func describeGrant(g Grant) string {
+func describeGrant(g, askable Grant) string {
 	var out strings.Builder
 	out.WriteString("## This session\n\n")
 
@@ -168,8 +174,22 @@ func describeGrant(g Grant) string {
 	canDrop := g.Permits(Need(DomainRouting, Drop)) ||
 		g.Permits(Need(DomainFunctions, Drop)) ||
 		g.Permits(Need(DomainSchedules, Drop))
+	// What approval could add beyond the grant itself.
+	askDrop := !canDrop && len(askableScopes(g, askable)) > 0
 
 	switch {
+	case canChange && askDrop:
+		out.WriteString("You can create and update things, and execute functions to test " +
+			"them. Deleting needs the user's explicit approval, and you can ask for it: " +
+			"when the user asks you to remove something, call the deleting tool — the " +
+			"dashboard then asks the user to confirm, the call runs only if they allow " +
+			"it, and the tool result tells you which. Say what you are about to delete " +
+			"(name and id) before the call. Never call a deleting tool for something " +
+			"the user did not ask to remove, and never work around a declined " +
+			"approval; if they decline, do as they say.\n\n" +
+			"Before a change that affects live traffic, say in one sentence what you are " +
+			"about to do. Afterwards, report what exists now, including any endpoint URL " +
+			"the user needs.")
 	case !canChange:
 		out.WriteString("You are in read-only mode. You can inspect the account, read the " +
 			"documentation and search the web, but you cannot change anything. If the user " +
@@ -200,7 +220,25 @@ func describeGrant(g Grant) string {
 	} else {
 		out.WriteString(strings.Join(parts, ", ") + ".")
 	}
+	if extra := askableScopes(g, askable); len(extra) > 0 {
+		names := make([]string, 0, len(extra))
+		for _, s := range extra {
+			names = append(names, s.String())
+		}
+		out.WriteString(" With the user's approval, asked for per call: " + strings.Join(names, ", ") + ".")
+	}
 	return out.String()
+}
+
+// askableScopes is the access in askable that g does not already permit.
+func askableScopes(g, askable Grant) []Scope {
+	var out []Scope
+	for _, s := range askable.Scopes() {
+		if missing := g.Shortfall(s); missing != 0 {
+			out = append(out, Scope{Domain: s.Domain, Access: missing})
+		}
+	}
+	return out
 }
 
 func flatten(s string) string { return strings.Join(strings.Fields(s), " ") }

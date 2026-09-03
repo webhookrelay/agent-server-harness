@@ -30,6 +30,19 @@ const (
 	// The event carries the exact access that was missing, so a host can offer
 	// the user a precise approval and call Session.Widen on yes.
 	EventRefused EventType = "refused"
+	// EventApprovalRequested reports that a tool call is paused waiting for a
+	// human to allow it: the host's AskCall guard is asking. Tool, CallID and
+	// Input name the call (the same CallID as its EventToolCall), Needs the
+	// access it lacks, Deadline when the host will give up waiting. The
+	// harness never emits it; a host publishes it into its own event stream
+	// from inside the guard, alongside the session's events.
+	EventApprovalRequested EventType = "approval_requested"
+	// EventApprovalResolved follows with the decision: Approved, Remember
+	// (the approval was also recorded for the rest of the conversation) and
+	// Text (the human's reason or the host's, e.g. "no answer in time"). An
+	// approved call then runs and reports EventToolResult as usual; a denied
+	// one reports EventRefused.
+	EventApprovalResolved EventType = "approval_resolved"
 	// EventUsage reports cumulative token spend for the turn.
 	EventUsage EventType = "usage"
 	// EventCompaction reports that older history was folded into a summary
@@ -80,6 +93,12 @@ type Event struct {
 	Summary string `json:"summary,omitempty"`
 	// IsError marks a failed tool result.
 	IsError bool `json:"is_error,omitempty"`
+
+	// Approved and Remember carry the decision on EventApprovalResolved.
+	Approved bool `json:"approved,omitempty"`
+	Remember bool `json:"remember,omitempty"`
+	// Deadline is when the host stops waiting, on EventApprovalRequested.
+	Deadline time.Time `json:"deadline,omitempty"`
 
 	// Iteration is the loop pass that produced this event, from 1.
 	Iteration int `json:"iteration,omitempty"`
