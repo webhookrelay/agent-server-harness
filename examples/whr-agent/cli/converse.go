@@ -149,14 +149,29 @@ func runChat(argv []string) error {
 	a.console.attach(u)
 	u.banner(chatBanner(a, conv))
 
-	// One reader owns stdin, because the console has to stay usable *during* a	// One reader owns stdin, because the console has to stay usable *during* a
+	// One reader owns stdin, because the console has to stay usable *during* a	// Ask the terminal to mark pastes, so a multi-line payload is one message.
+	if isTerminal() {
+		fmt.Print(pasteOn)
+		defer fmt.Print(pasteOff)
+	}
+
+	// One reader owns stdin, because the console has to stay usable *during* a
 	// turn: stopping a sub-agent is worthless if you can only type between them.
 	lines := readLines(os.Stdin)
 	var pending []llm.Attachment
 
 	for {
 		u.prompt(len(pending))
-		line, ok := <-lines
+		var line string
+		var ok bool
+		select {
+		case line, ok = <-lines:
+		case <-ctx.Done():
+			// Ctrl-C while waiting for input: leave through the defers, so the
+			// terminal does not keep bracketed paste enabled after we exit.
+			fmt.Println()
+			return nil
+		}
 		if !ok {
 			fmt.Println()
 			return nil
@@ -214,6 +229,7 @@ const chatHelp = `  /help            this list
   /grant           what this session is permitted to do
   /session         the conversation id, for -session on a later run
   /attach <path>   queue an image for your next message
+                   (paste a multi-line payload directly — it stays one message)
   /children        sub-agents running right now
   /stop <child>    stop one sub-agent; the agent decides what to do next
   /stop            end the current turn
@@ -256,15 +272,51 @@ func toolNames(a *host) []string {
 }
 
 // readLines turns stdin into a channel so the event loop can select on both it
-// and the session's events.
+// and the session's events. A bracketed paste arrives as one message however
+// many newlines it contains: the terminal marks where it began and ended, and
+// everything between is what the human meant to send, not a sequence of
+// separate lines to act on one at a time.
 func readLines(from *os.File) <-chan string {
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
 		in := bufio.NewScanner(from)
-		in.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		// A pasted payload can be one very long line of minified JSON.
+		in.Buffer(make([]byte, 0, 64<<10), 8<<20)
+
+		var pasted []string
+		pasting := false
+
 		for in.Scan() {
-			lines <- in.Text()
+			text := in.Text()
+
+			if pasting {
+				if end := strings.Index(text, pasteEnd); end >= 0 {
+					lines <- strings.Join(append(pasted, text[:end]), "\n")
+					pasted, pasting = nil, false
+					continue
+				}
+				pasted = append(pasted, text)
+				continue
+			}
+
+			start := strings.Index(text, pasteStart)
+			if start < 0 {
+				lines <- text
+				continue
+			}
+			// Whatever was typed before the paste belongs to the same message.
+			head, rest := text[:start], text[start+len(pasteStart):]
+			if end := strings.Index(rest, pasteEnd); end >= 0 {
+				lines <- head + rest[:end] + rest[end+len(pasteEnd):]
+				continue
+			}
+			pasted, pasting = []string{head + rest}, true
+		}
+
+		// stdin closed mid-paste: send what arrived rather than dropping it.
+		if len(pasted) > 0 {
+			lines <- strings.Join(pasted, "\n")
 		}
 	}()
 	return lines

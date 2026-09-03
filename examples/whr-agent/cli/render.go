@@ -57,9 +57,26 @@ func colorEnabled(plain bool) bool {
 	if plain || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return false
 	}
+	return isTerminal()
+}
+
+// isTerminal is separate from colorEnabled because bracketed paste is not a
+// decoration: NO_COLOR should strip the colours and still let you paste.
+func isTerminal() bool {
 	info, err := os.Stdout.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
+
+// Bracketed paste. With it on, the terminal wraps pasted text in these markers,
+// which is the only way to tell a pasted newline from a pressed Return — and
+// without that distinction a pasted payload is torn into one message and forty
+// stray control commands.
+const (
+	pasteOn    = "\x1b[?2004h"
+	pasteOff   = "\x1b[?2004l"
+	pasteStart = "\x1b[200~"
+	pasteEnd   = "\x1b[201~"
+)
 
 const (
 	ansiReset  = "\x1b[0m"
@@ -99,7 +116,10 @@ func (u *ui) tick() {
 }
 
 func (u *ui) drawStatus() {
-	if u.status == "" || !u.color {
+	// While prose is streaming, the cursor sits mid-line in the reply itself.
+	// Redrawing the spinner there erases what has been written so far, which
+	// reads as the agent's own words being chewed up: "⠴ thinking at a payload".
+	if u.status == "" || !u.color || u.streaming {
 		return
 	}
 	// The elapsed count only appears once a turn has run long enough to make
@@ -259,14 +279,17 @@ func tagPlain(child string) string {
 
 // spend renders tokens with the cache hit rate, which is the number worth
 // watching: a turn that misses the cache costs several times one that hits it.
+//
+// The prompt total comes from UsageTotals rather than being added up here. The
+// two providers disagree about whether InputTokens already includes the cached
+// tokens, and adding them anyway reported a session running at 96% as 49%.
 func spend(usage *harness.UsageTotals) string {
 	if usage == nil {
 		return ""
 	}
-	line := fmt.Sprintf(" · %s in / %s out", count(usage.InputTokens), count(usage.OutputTokens))
-	if cached := usage.CacheRead + usage.CacheWrite; cached > 0 {
-		total := usage.InputTokens + cached
-		line += fmt.Sprintf(" · %.0f%% cached", 100*float64(usage.CacheRead)/float64(total))
+	line := fmt.Sprintf(" · %s in / %s out", count(usage.PromptTokens()), count(usage.OutputTokens))
+	if usage.CacheRead+usage.CacheWrite > 0 {
+		line += fmt.Sprintf(" · %.0f%% cached", 100*usage.CacheHitRate())
 	}
 	return line
 }

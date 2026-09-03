@@ -195,6 +195,12 @@ are indented and tagged with the id you pass to `/stop`. Colour is dropped
 automatically when the output is not a terminal, and `-plain` or `NO_COLOR`
 turns it off explicitly.
 
+Pasting a multi-line payload sends it as one message. That needs bracketed
+paste, which the CLI turns on for the terminal and off again on the way out —
+without it there is no way to tell a pasted newline from a pressed Return, and
+a pasted JSON body is torn into one message followed by a stream of stray
+commands.
+
 This is line-based ANSI on the normal screen buffer rather than a full-screen
 TUI, and that is deliberate: the console has to stay usable *while* the agent
 works, and an alternate-screen viewport that owned the keyboard would take that

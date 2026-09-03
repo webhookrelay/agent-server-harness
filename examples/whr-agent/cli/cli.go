@@ -131,6 +131,8 @@ type options struct {
 	playbooks   string
 	files       fileList
 	destructive bool
+	connections bool
+	codeMode    bool
 	verbose     bool
 	steps       int
 	timeout     time.Duration
@@ -153,6 +155,8 @@ func (o *options) bind(fs *flag.FlagSet) {
 	fs.StringVar(&o.playbooks, "playbooks", os.Getenv("PLAYBOOKS_DIR"), "path to a playbooks (skills) checkout")
 	fs.Var(&o.files, "file", "seed a local file into the agent's workspace as `path[:as]` (repeatable)")
 	fs.BoolVar(&o.destructive, "destructive", false, "register the deleting tools (still needs -grant custodian)")
+	fs.BoolVar(&o.connections, "connections", false, "offer the cloud tools: AWS/GCP/Azure connections and the queue, topic, storage, email and chat routes built on them")
+	fs.BoolVar(&o.codeMode, "code", false, "offer code_execute: one JS program running many tool calls, for questions that correlate a lot of state")
 	fs.BoolVar(&o.verbose, "v", false, "log every tool call to stderr")
 	fs.IntVar(&o.steps, "steps", 24, "maximum model round trips per turn")
 	fs.DurationVar(&o.timeout, "timeout", 5*time.Minute, "wall-clock limit for one turn")
@@ -258,6 +262,8 @@ func (o *options) buildWith(knowledge *knowledgetools.Catalog) (*host, error) {
 		Provider:      provider,
 		Grant:         grant,
 		Destructive:   o.destructive,
+		Connections:   o.connections,
+		CodeMode:      o.codeMode,
 		Playbooks:     guides,
 		Identity:      identity,
 		ExaAPIKey:     os.Getenv("EXA_API_KEY"),

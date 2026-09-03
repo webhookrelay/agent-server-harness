@@ -35,3 +35,25 @@ func TestAttachmentsAreRejectedRatherThanSilentlyDropped(t *testing.T) {
 	// The error names what would work, so a host can fix it without reading us.
 	require.True(t, strings.Contains(err.Error(), "image/png"))
 }
+
+// The two providers disagree about InputTokens. OpenAI-style servers report
+// prompt_tokens as the whole prompt with cached_tokens a subset of it;
+// Anthropic reports input_tokens as the part that was not served from cache.
+// Adding the fields is right for one and double-counts for the other, and
+// getting it wrong reported a session running at 96% as 49%.
+func TestCacheAccountingHandlesBothProviderConventions(t *testing.T) {
+	// vLLM / OpenAI: 70,800 prompt tokens of which 68,000 were cached.
+	openai := Usage{InputTokens: 70_800, CacheRead: 68_000, OutputTokens: 283}
+	require.Equal(t, 70_800, openai.PromptTokens())
+	require.InDelta(t, 0.96, openai.CacheHitRate(), 0.01)
+
+	// Anthropic: 2,800 fresh tokens plus 68,000 read from cache — the same
+	// prompt, reported the other way, must produce the same answer.
+	anthropic := Usage{InputTokens: 2_800, CacheRead: 68_000, OutputTokens: 283}
+	require.Equal(t, 70_800, anthropic.PromptTokens())
+	require.InDelta(t, 0.96, anthropic.CacheHitRate(), 0.01)
+
+	require.Zero(t, Usage{}.CacheHitRate(), "no reads is zero, not a division by zero")
+	require.Zero(t, Usage{InputTokens: 500}.CacheHitRate())
+	require.Equal(t, 500, Usage{InputTokens: 500}.PromptTokens())
+}

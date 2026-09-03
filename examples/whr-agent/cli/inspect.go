@@ -180,20 +180,31 @@ func runCheck(argv []string) error {
 		entries, bytes))
 
 	// One real API call, so a bad key fails here rather than mid-conversation.
+	// It reads routing rather than account details: /v1/user/info does not
+	// answer for key/secret credentials — it serves the dashboard page — so
+	// probing with it reported working credentials as broken.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out := a.Kit().Run(ctx, harness.Call{Tool: "relay_account", Grant: a.Grant()})
+	out := a.Kit().Run(ctx, harness.Call{Tool: "relay_buckets", Grant: a.Grant()})
 	if out.Failed {
 		report(false, "Webhook Relay API", out.Body)
 		if strings.Contains(out.Label, "not authenticated") {
-			fmt.Println("\n  The credentials were not accepted. A key or secret that is " +
-				"truncated\n  or wrong produces exactly this: the API serves the dashboard " +
-				"page rather\n  than refusing. Check both values are complete at " +
-				"https://my.webhookrelay.com/tokens.")
+			fmt.Println("\n  The API served a web page instead of data. Usually that means a " +
+				"key or\n  secret that is truncated or wrong — check both are complete at\n" +
+				"  https://my.webhookrelay.com/tokens.")
 		}
 		return fmt.Errorf("could not reach the Webhook Relay API")
 	}
 	report(true, "Webhook Relay API", out.Label)
+
+	// Account details are informational: an account this agent can configure
+	// but cannot name is odd, not broken.
+	if info := a.Kit().Run(ctx, harness.Call{Tool: "relay_account", Grant: a.Grant()}); info.Failed {
+		report(true, "account details", "unavailable for these credentials (key/secret cannot "+
+			"read /v1/user/info); everything else works")
+	} else {
+		report(true, "account details", info.Label)
+	}
 	return nil
 }
 

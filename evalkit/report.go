@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/webhookrelay/agent-server-harness/llm"
 )
 
 // Report is one eval run. It is written as JSON so runs can be diffed; the
@@ -157,22 +159,8 @@ func (r *Report) finalize() {
 }
 
 // cacheHitRate handles both reporting conventions without knowing the
-// provider: OpenAI-style servers count cached tokens inside prompt tokens,
-// Anthropic reports them separately. When reads fit inside the input count
-// they are treated as a subset; otherwise as additional.
-func cacheHitRate(input, cacheRead int) float64 {
-	if cacheRead <= 0 {
-		return 0
-	}
-	denom := input
-	if cacheRead > input {
-		denom = input + cacheRead
-	}
-	if denom == 0 {
-		return 0
-	}
-	return float64(cacheRead) / float64(denom)
-}
+// provider; llm.HitRate holds the single definition of the rule.
+func cacheHitRate(input, cacheRead int) float64 { return llm.HitRate(input, cacheRead, 0) }
 
 // uncachedInputTokens handles the same two provider conventions as
 // cacheHitRate: OpenAI includes cached tokens in input; Anthropic reports new

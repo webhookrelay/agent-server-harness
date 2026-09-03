@@ -10,6 +10,7 @@ import (
 	"time"
 
 	whragent "github.com/webhookrelay/agent-server-harness/examples/whr-agent"
+	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/sessionstore"
 )
 
@@ -146,11 +147,10 @@ func showSession(ctx context.Context, store *sessionstore.Store, id string) erro
 // cacheRate is the number worth watching: a conversation that stops hitting
 // the cache costs several times more per turn than one that keeps hitting it.
 func cacheRate(r sessionstore.SessionRecord) string {
-	total := r.InputTokens + r.CacheReadTokens + r.CacheWriteTokens
-	if total == 0 {
+	if r.CacheReadTokens == 0 {
 		return "-"
 	}
-	return fmt.Sprintf("%.0f%%", 100*float64(r.CacheReadTokens)/float64(total))
+	return fmt.Sprintf("%.0f%%", 100*llm.HitRate(r.InputTokens, r.CacheReadTokens, r.CacheWriteTokens))
 }
 
 func orDash(s string) string {

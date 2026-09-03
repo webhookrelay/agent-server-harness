@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -183,4 +184,80 @@ func TestConsoleWriterIsPlainStderrUntilAttached(t *testing.T) {
 	_, err := newConsoleWriter(&buf).Write([]byte("wiring failed\n"))
 	require.NoError(t, err)
 	require.Equal(t, "wiring failed\n", buf.String())
+}
+
+// Pasting a multi-line payload used to send the first line as the message and
+// deliver the rest to the in-turn control handler, one "the agent is working"
+// per line, with the payload itself never reaching the agent.
+func TestABracketedPasteArrivesAsOneMessage(t *testing.T) {
+	payload := "{\n  \"id\": 42,\n  \"items\": [1, 2, 3]\n}"
+	got := feed(t, pasteStart+payload+pasteEnd+"\n")
+	require.Equal(t, []string{payload}, got)
+}
+
+// Text typed before a paste is part of the same message, not a separate one.
+func TestTypingBeforeAPasteStaysOneMessage(t *testing.T) {
+	got := feed(t, "turn this into a slack message: "+pasteStart+"{\n  \"a\": 1\n}"+pasteEnd+"\n")
+	require.Equal(t, []string{"turn this into a slack message: {\n  \"a\": 1\n}"}, got)
+}
+
+func TestASingleLinePasteIsNotSplit(t *testing.T) {
+	got := feed(t, pasteStart+`{"id":42}`+pasteEnd+"\n")
+	require.Equal(t, []string{`{"id":42}`}, got)
+}
+
+// Typed lines are unaffected: without markers, one line is one message.
+func TestTypedLinesAreUnchanged(t *testing.T) {
+	require.Equal(t, []string{"how many buckets?", "/children", "/quit"},
+		feed(t, "how many buckets?\n/children\n/quit\n"))
+}
+
+// Ctrl-D in the middle of a paste must send what arrived rather than drop it.
+func TestAnUnterminatedPasteIsStillDelivered(t *testing.T) {
+	require.Equal(t, []string{"line one\nline two"}, feed(t, pasteStart+"line one\nline two\n"))
+}
+
+// The spinner sits on the cursor's line. While prose streams, that line is the
+// reply being written, and redrawing there ate the agent's own words.
+func TestTheSpinnerDoesNotOverwriteStreamingProse(t *testing.T) {
+	var buf bytes.Buffer
+	u := newUI(&buf, true, false)
+	u.setStatus("thinking")
+
+	u.event(harness.Event{Type: harness.EventTextDelta, Text: "You have three ", Iteration: 1})
+	u.tick()
+	u.tick()
+	u.event(harness.Event{Type: harness.EventTextDelta, Text: "buckets.", Iteration: 1})
+
+	require.Contains(t, buf.String(), "You have three buckets.")
+	// \r\x1b[K after the first fragment would have erased it.
+	first := strings.Index(buf.String(), "You have three ")
+	require.NotContains(t, buf.String()[first:], "\r\x1b[K")
+}
+
+// Once the reply is finished the spinner is welcome back.
+func TestTheSpinnerReturnsAfterStreamingEnds(t *testing.T) {
+	var buf bytes.Buffer
+	u := newUI(&buf, true, false)
+	u.event(harness.Event{Type: harness.EventTextDelta, Text: "done", Iteration: 1})
+	u.event(harness.Event{Type: harness.EventText, Text: "done", Iteration: 1})
+	buf.Reset()
+	u.tick()
+	require.Contains(t, buf.String(), "thinking")
+}
+
+// feed runs stdin through readLines and collects every message it produced.
+func feed(t *testing.T, input string) []string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "stdin")
+	require.NoError(t, os.WriteFile(file, []byte(input), 0o600))
+	handle, err := os.Open(file)
+	require.NoError(t, err)
+	defer handle.Close()
+
+	var got []string
+	for line := range readLines(handle) {
+		got = append(got, line)
+	}
+	return got
 }

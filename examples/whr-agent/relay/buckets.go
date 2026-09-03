@@ -23,6 +23,12 @@ type bucketShape struct {
 	Auth        string        `json:"auth,omitempty"`
 	Inputs      []inputShape  `json:"inputs,omitempty"`
 	Outputs     []outputShape `json:"outputs,omitempty"`
+	// CloudInputs and CloudOutputs are the queue, topic, storage, email and
+	// chat routes. They are listed here because they carry function ids like
+	// any other route, and omitting them made a function attached to one look
+	// unreferenced — the same failure as leaving out response_function_id.
+	CloudInputs  []cloudRouteShape `json:"cloud_inputs,omitempty"`
+	CloudOutputs []cloudRouteShape `json:"cloud_outputs,omitempty"`
 }
 
 type inputShape struct {
@@ -39,10 +45,16 @@ type outputShape struct {
 	Name        string `json:"name"`
 	Destination string `json:"destination"`
 	FunctionID  string `json:"function_id,omitempty"`
-	Disabled    bool   `json:"disabled,omitempty"`
-	Internal    bool   `json:"internal,omitempty"`
-	LockPath    bool   `json:"lock_path,omitempty"`
-	Description string `json:"description,omitempty"`
+	// ResponseFunctionID runs after delivery, on the destination's response.
+	// It is a second, independent way an output uses a function, and leaving
+	// it out of this projection made a live function look unreferenced: asked
+	// which functions nothing used, the agent named one that was attached
+	// here, because the only place it appears was invisible.
+	ResponseFunctionID string `json:"response_function_id,omitempty"`
+	Disabled           bool   `json:"disabled,omitempty"`
+	Internal           bool   `json:"internal,omitempty"`
+	LockPath           bool   `json:"lock_path,omitempty"`
+	Description        string `json:"description,omitempty"`
 }
 
 func shapeBucket(b *webhookrelay.Bucket) bucketShape {
@@ -55,6 +67,12 @@ func shapeBucket(b *webhookrelay.Bucket) bucketShape {
 	}
 	for _, o := range b.Outputs {
 		out.Outputs = append(out.Outputs, shapeOutput(o))
+	}
+	for _, i := range b.ServiceConnectionInputs {
+		out.CloudInputs = append(out.CloudInputs, shapeCloudInput(i))
+	}
+	for _, o := range b.ServiceConnectionOutputs {
+		out.CloudOutputs = append(out.CloudOutputs, shapeCloudOutput(o))
 	}
 	return out
 }
@@ -69,7 +87,8 @@ func shapeInput(i *webhookrelay.Input) inputShape {
 func shapeOutput(o *webhookrelay.Output) outputShape {
 	return outputShape{
 		ID: o.ID, Name: o.Name, Destination: o.Destination, FunctionID: o.FunctionID,
-		Disabled: o.Disabled, Internal: o.Internal, LockPath: o.LockPath,
+		ResponseFunctionID: o.ResponseFunctionID,
+		Disabled:           o.Disabled, Internal: o.Internal, LockPath: o.LockPath,
 		Description: o.Description,
 	}
 }
@@ -93,9 +112,13 @@ func authName(t webhookrelay.AuthType) string {
 func listBuckets(api *webhookrelay.API) harness.Tool {
 	return harness.Tool{
 		Name: "relay_buckets",
-		Purpose: "List every bucket on the account with its inputs (the public endpoints " +
-			"that receive requests) and outputs (where those requests go). Start here " +
-			"when you need to know how the account is wired.",
+		Purpose: "List every bucket on the account with everything attached to it: inputs " +
+			"(the public endpoints that receive requests), outputs (where those requests " +
+			"go), and any cloud routes — queues, topics, storage buckets, inbound email, " +
+			"chat webhooks. Start here when you need to know how the account is wired. " +
+			"This one call is the whole routing picture, including every function_id and " +
+			"response_function_id in use, so there is no need to walk the buckets one by " +
+			"one afterwards.",
 		Params: harness.NoParams(),
 		Needs:  see(harness.DomainRouting),
 		Invoke: func(ctx context.Context, _ json.RawMessage) (harness.Output, error) {
@@ -117,8 +140,9 @@ func listBuckets(api *webhookrelay.API) harness.Tool {
 
 func getBucket(api *webhookrelay.API) harness.Tool {
 	return harness.Tool{
-		Name:    "relay_bucket",
-		Purpose: "Look at one bucket by name or ID, including its inputs and outputs.",
+		Name: "relay_bucket",
+		Purpose: "Look at one bucket by name or ID, including its inputs, outputs and any " +
+			"cloud routes, with the functions attached to each.",
 		Params: harness.Object(
 			harness.Text("ref", "The bucket name or ID.").Required(),
 		),

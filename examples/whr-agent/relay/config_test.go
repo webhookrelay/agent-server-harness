@@ -48,11 +48,11 @@ func TestEmptyFunctionConfigExplainsTheSymptom(t *testing.T) {
 	require.Contains(t, out.Body, "cfg.get()")
 }
 
-// An unauthenticated request is answered with the dashboard page, so the SDK
-// reports a JSON parse error rather than a 401. Read literally that looks like
-// a missing resource, and the agent goes hunting for something that was never
-// the problem — a wasted turn, and a wrong explanation to the user.
-func TestAnUnauthenticatedResponseIsNotReportedAsAMissingResource(t *testing.T) {
+// The API answers some requests with the dashboard page rather than JSON, so
+// the SDK reports a parse error instead of a status. Read literally that looks
+// like a missing resource, and the agent goes hunting for something that was
+// never the problem — a wasted turn, and a wrong explanation to the user.
+func TestAWebPageResponseIsNotReportedAsAMissingResource(t *testing.T) {
 	api := fakeAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<!doctype html><html><title>Webhook-Relay</title></html>`))
@@ -60,7 +60,11 @@ func TestAnUnauthenticatedResponseIsNotReportedAsAMissingResource(t *testing.T) 
 
 	out := invoke(t, listFunctionConfig(api), `{"function_id":"fn-1"}`)
 	require.True(t, out.Failed)
-	require.Contains(t, out.Body, "was not authenticated")
+	require.Contains(t, out.Body, "returned a web page instead of data")
 	require.Contains(t, out.Label, "not authenticated")
 	require.NotContains(t, out.Body, "list the resource first")
+	// Both causes are named: a refused credential, and an endpoint that does
+	// not serve this credential type — /v1/user/info does neither for a
+	// key/secret pair, and calling that "not authenticated" was wrong.
+	require.Contains(t, out.Body, "does not serve them")
 }

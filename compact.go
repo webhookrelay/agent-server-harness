@@ -55,13 +55,7 @@ func (p *CompactPolicy) threshold(maxOutput int) int {
 // report. Providers disagree about whether cached tokens are inside the input
 // count (OpenAI style) or beside it (Anthropic style); when the cache traffic
 // fits inside the input count it is assumed to be a subset.
-func contextEstimate(u llm.Usage) int {
-	cached := u.CacheRead + u.CacheWrite
-	if cached <= u.InputTokens {
-		return u.InputTokens
-	}
-	return u.InputTokens + cached
-}
+func contextEstimate(u llm.Usage) int { return u.PromptTokens() }
 
 // estimateTokens is the deliberately crude bytes/4 heuristic. Compaction
 // needs "roughly how big", not a tokenizer: the reserve absorbs the error.

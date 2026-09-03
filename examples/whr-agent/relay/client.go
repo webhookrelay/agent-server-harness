@@ -27,6 +27,15 @@ type Options struct {
 	// permits Drop, so this is a second, independent opt-in: a host that never
 	// wants deletion available leaves it false and the tools do not exist.
 	Destructive bool
+
+	// Connections registers the cloud tools: stored AWS/GCP/Azure credentials,
+	// and the queue, topic, storage and chat routes built on them.
+	//
+	// Opt-in because a connection is standing access to the customer's own
+	// cloud, which is a different kind of authority from moving webhooks around
+	// inside the account — see DomainConnections. An account that uses none of
+	// this pays nothing for it: eight tools stay out of the prompt.
+	Connections bool
 }
 
 // Tools returns the Webhook Relay tool group for one account's client.
@@ -55,10 +64,19 @@ func Tools(api *webhookrelay.API, opts Options) []harness.Tool {
 		deliveryLog(api),
 		deliveryDetail(api),
 	}
+	if opts.Connections {
+		tools = append(tools,
+			listConnections(api), saveConnection(api),
+			listCloudRoutes(api), createCloudInput(api), createCloudOutput(api))
+	}
 	if opts.Destructive {
 		tools = append(tools,
 			deleteBucket(api), deleteOutput(api), deleteFunction(api),
 			deleteFunctionConfig(api))
+		if opts.Connections {
+			tools = append(tools, deleteConnection(api),
+				deleteCloudRoute(api, "input"), deleteCloudRoute(api, "output"))
+		}
 	}
 	return tools
 }
@@ -73,15 +91,19 @@ func drop(d harness.Domain) harness.Scope   { return harness.Need(d, harness.Dro
 // failed renders an SDK error as something the model can act on, rather than a
 // Go error string it will read out to the user verbatim.
 func failed(action string, err error) harness.Output {
-	if unauthenticated(err) {
-		// An unauthenticated request to the API is answered with the dashboard
-		// page, so the SDK surfaces a JSON parse error rather than a 401. Left
-		// alone it reads as a missing resource, and the agent goes hunting for
-		// something that was never the problem.
+	if servedWebPage(err) {
+		// The API answers some requests with the dashboard page rather than
+		// JSON, so the SDK surfaces a parse error instead of a status. Two
+		// causes: credentials it rejected, or an endpoint that does not serve
+		// this credential type at all — /v1/user/info does not answer for a
+		// key/secret pair. Neither is fixable by calling another tool, and
+		// left alone the message reads as a missing resource, which sends the
+		// agent hunting for something that was never the problem.
 		return harness.Problem(
-			"Could not %s: the API returned a web page instead of data, which means the "+
-				"request was not authenticated. This is a host configuration problem, not "+
-				"something you can fix by calling another tool — report it and stop.", action).
+			"Could not %s: the API returned a web page instead of data. Either the "+
+				"credentials were refused or this endpoint does not serve them. Either way "+
+				"it is a host configuration problem you cannot fix by calling another tool: "+
+				"say so, and carry on with what you can reach.", action).
 			As("%s failed: not authenticated", action)
 	}
 	return harness.Problem(
@@ -90,8 +112,8 @@ func failed(action string, err error) harness.Output {
 		As("%s failed", action)
 }
 
-// unauthenticated spots the HTML dashboard body. Matching on the parse error is
+// servedWebPage spots the HTML dashboard body. Matching on the parse error is
 // unpleasant, but the alternative is telling the model to go and list things.
-func unauthenticated(err error) bool {
+func servedWebPage(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "invalid character '<'")
 }

@@ -97,6 +97,18 @@ type Event struct {
 	Child string `json:"child,omitempty"`
 }
 
+// PromptTokens is everything the model read across the turn, cached or not,
+// and CacheHitRate the fraction of it served from cache. Both defer to
+// llm.PromptTotal, which owns the one tricky part: the two providers disagree
+// about whether InputTokens already includes the cached tokens.
+func (u UsageTotals) PromptTokens() int {
+	return llm.PromptTotal(u.InputTokens, u.CacheRead, u.CacheWrite)
+}
+
+func (u UsageTotals) CacheHitRate() float64 {
+	return llm.HitRate(u.InputTokens, u.CacheRead, u.CacheWrite)
+}
+
 // UsageTotals is cumulative spend for a turn.
 type UsageTotals struct {
 	InputTokens  int `json:"input_tokens"`

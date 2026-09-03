@@ -303,3 +303,68 @@ func TestDocsAcceptParameterAliases(t *testing.T) {
 			"alias %q did not resolve to the signature: %s", key, out.Body)
 	}
 }
+
+// A program that wraps its calls in try/catch used to swallow the budget error
+// and keep looping: every further call refused, each failure indistinguishable
+// from an ordinary per-call error, and the program finishing on partial data it
+// had no reason to distrust. A budget a program can decide to ignore is not a
+// budget, so exhaustion now interrupts the VM instead of throwing.
+func TestABudgetExhaustionCannotBeCaught(t *testing.T) {
+	var dispatched atomic.Int32
+	counter := harness.Tool{
+		Name: "count", Purpose: "Count one call, for testing the in-program budget.",
+		Params: harness.NoParams(), Needs: harness.Need(harness.DomainNotes, harness.See),
+		Invoke: func(context.Context, json.RawMessage) (harness.Output, error) {
+			dispatched.Add(1)
+			return harness.Say("ok"), nil
+		},
+	}
+	group := codemode.New(codemode.Options{MaxToolCalls: 5})
+	kit, err := harness.NewKit([]harness.Tool{counter}, group.Tools())
+	require.NoError(t, err)
+	group.Bind(kit)
+
+	grant := harness.NewGrant("test",
+		harness.Need(harness.DomainNotes, harness.See),
+		harness.Need(codemode.Domain, harness.See|harness.Run))
+
+	out := kit.Run(t.Context(), harness.Call{
+		Tool: "code_execute", Grant: grant,
+		Args: json.RawMessage(`{"code":"let ok=0, caught=0;\nfor (let i=0;i<40;i++){ try { tools.count(); ok++ } catch (e) { caught++ } }\nreturn {ok, caught}"}`),
+	})
+
+	require.True(t, out.Failed, "the program finished despite blowing its budget")
+	require.Contains(t, out.Body, "budget of 5 tool calls")
+	require.Equal(t, int32(5), dispatched.Load(),
+		"more calls reached the kit than the budget allows")
+}
+
+// The reported count must be calls that actually ran. It counted attempts, so
+// a program that tried 134 times against a cap of 50 reported 134 — a number
+// no host could reconcile with its own tool-call records.
+func TestTheReportedCountIsCallsThatRan(t *testing.T) {
+	var dispatched atomic.Int32
+	counter := harness.Tool{
+		Name: "count", Purpose: "Count one call, for testing the in-program budget.",
+		Params: harness.NoParams(), Needs: harness.Need(harness.DomainNotes, harness.See),
+		Invoke: func(context.Context, json.RawMessage) (harness.Output, error) {
+			dispatched.Add(1)
+			return harness.Say("ok"), nil
+		},
+	}
+	group := codemode.New(codemode.Options{MaxToolCalls: 10})
+	kit, err := harness.NewKit([]harness.Tool{counter}, group.Tools())
+	require.NoError(t, err)
+	group.Bind(kit)
+
+	out := kit.Run(t.Context(), harness.Call{
+		Tool: "code_execute",
+		Grant: harness.NewGrant("test",
+			harness.Need(harness.DomainNotes, harness.See),
+			harness.Need(codemode.Domain, harness.See|harness.Run)),
+		Args: json.RawMessage(`{"code":"for (let i=0;i<3;i++) tools.count(); return 'done'"}`),
+	})
+	require.False(t, out.Failed)
+	require.Equal(t, int32(3), dispatched.Load())
+	require.Contains(t, out.Label, "3 tool calls")
+}

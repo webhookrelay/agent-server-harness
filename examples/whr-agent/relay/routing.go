@@ -164,6 +164,8 @@ func createOutput(api *webhookrelay.API) harness.Tool {
 			harness.Text("destination", "The full destination URL.").Required(),
 			harness.Text("function_id",
 				"Optional function ID—not its name—that transforms requests just before this destination sees them. Use the ID returned by relay_create_function or relay_function."),
+			harness.Text("response_function_id",
+				"Optional function ID that runs AFTER delivery, once the destination's response or the final error is known. Use it to alert on failures or push metrics, not to reshape the request."),
 			harness.Flag("internal", "True when the destination is on localhost or a private network."),
 			harness.Flag("lock_path", "True prevents the request path from extending the destination URL."),
 			harness.Number("timeout", "Optional destination response timeout, in seconds."),
@@ -172,14 +174,15 @@ func createOutput(api *webhookrelay.API) harness.Tool {
 		Needs: change(harness.DomainRouting),
 		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
 			a, err := harness.Decode[struct {
-				Bucket      string `json:"bucket"`
-				Name        string `json:"name"`
-				Destination string `json:"destination"`
-				FunctionID  string `json:"function_id"`
-				Internal    bool   `json:"internal"`
-				LockPath    bool   `json:"lock_path"`
-				Timeout     int    `json:"timeout"`
-				Description string `json:"description"`
+				Bucket             string `json:"bucket"`
+				Name               string `json:"name"`
+				Destination        string `json:"destination"`
+				FunctionID         string `json:"function_id"`
+				ResponseFunctionID string `json:"response_function_id"`
+				Internal           bool   `json:"internal"`
+				LockPath           bool   `json:"lock_path"`
+				Timeout            int    `json:"timeout"`
+				Description        string `json:"description"`
 			}](args)
 			if err != nil {
 				return harness.Problem("%v", err), nil
@@ -193,7 +196,8 @@ func createOutput(api *webhookrelay.API) harness.Tool {
 			}
 			created, err := api.WithContext(ctx).CreateOutput(&webhookrelay.Output{
 				BucketID: bucket.ID, Name: a.Name, Destination: a.Destination,
-				FunctionID: a.FunctionID, Internal: a.Internal, LockPath: a.LockPath,
+				FunctionID: a.FunctionID, ResponseFunctionID: a.ResponseFunctionID,
+				Internal: a.Internal, LockPath: a.LockPath,
 				Timeout: a.Timeout, Description: a.Description,
 			})
 			if err != nil {
@@ -217,6 +221,8 @@ func updateOutput(api *webhookrelay.API) harness.Tool {
 			harness.Text("destination", "Optional new destination URL."),
 			harness.Text("function_id",
 				"Optional function ID to attach. Pass an empty string to detach."),
+			harness.Text("response_function_id",
+				"Optional function ID that runs after delivery, on the destination's response. Pass an empty string to detach."),
 			harness.Flag("disabled", "Optional. True stops forwarding here without deleting it."),
 			harness.Flag("lock_path", "Optional lock-path setting."),
 			harness.Number("timeout", "Optional response timeout, in seconds."),
@@ -225,15 +231,16 @@ func updateOutput(api *webhookrelay.API) harness.Tool {
 		Needs: change(harness.DomainRouting),
 		Invoke: func(ctx context.Context, args json.RawMessage) (harness.Output, error) {
 			a, err := harness.Decode[struct {
-				Bucket      string  `json:"bucket"`
-				ID          string  `json:"id"`
-				Name        *string `json:"name"`
-				Destination *string `json:"destination"`
-				FunctionID  *string `json:"function_id"`
-				Disabled    *bool   `json:"disabled"`
-				LockPath    *bool   `json:"lock_path"`
-				Timeout     *int    `json:"timeout"`
-				Description *string `json:"description"`
+				Bucket             string  `json:"bucket"`
+				ID                 string  `json:"id"`
+				Name               *string `json:"name"`
+				Destination        *string `json:"destination"`
+				FunctionID         *string `json:"function_id"`
+				ResponseFunctionID *string `json:"response_function_id"`
+				Disabled           *bool   `json:"disabled"`
+				LockPath           *bool   `json:"lock_path"`
+				Timeout            *int    `json:"timeout"`
+				Description        *string `json:"description"`
 			}](args)
 			if err != nil {
 				return harness.Problem("%v", err), nil
@@ -250,6 +257,9 @@ func updateOutput(api *webhookrelay.API) harness.Tool {
 			}
 			if a.FunctionID != nil {
 				current.FunctionID = *a.FunctionID
+			}
+			if a.ResponseFunctionID != nil {
+				current.ResponseFunctionID = *a.ResponseFunctionID
 			}
 			if a.Disabled != nil {
 				current.Disabled = *a.Disabled

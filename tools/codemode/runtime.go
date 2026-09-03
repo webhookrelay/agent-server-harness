@@ -97,11 +97,19 @@ func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, 
 	for _, t := range g.visible(grant) {
 		name := t.Name
 		_ = tools.Set(name, func(call goja.FunctionCall) goja.Value {
-			calls++
-			if calls > g.opts.MaxToolCalls {
+			if calls >= g.opts.MaxToolCalls {
+				// Interrupt rather than throw. A thrown error is catchable, and
+				// a program wrapping its calls in try/catch swallowed this one
+				// and kept looping — every further call refused, every failure
+				// looking like an ordinary per-call error, and the program
+				// finishing on partial data it had no reason to distrust. A
+				// budget a program can decide to ignore is not a budget.
+				vm.Interrupt(fmt.Sprintf(
+					"the program exceeded its budget of %d tool calls", g.opts.MaxToolCalls))
 				panic(vm.NewGoError(fmt.Errorf(
 					"the program exceeded its budget of %d tool calls", g.opts.MaxToolCalls)))
 			}
+			calls++
 			timer.Reset(g.opts.PerCallTimeout)
 
 			args := json.RawMessage(`{}`)

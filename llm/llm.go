@@ -160,6 +160,47 @@ type Usage struct {
 
 func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
 
+// PromptTokens is everything the model read this call, cached or not.
+//
+// It exists because the two providers disagree about what InputTokens means
+// and the harness deliberately does not normalise it away: an OpenAI-style
+// server reports prompt_tokens as the whole prompt with cached_tokens a subset
+// of it, while Anthropic reports input_tokens as the part that was *not*
+// served from cache. Adding the fields is right for one and double-counts for
+// the other.
+//
+// Reads that fit inside the input count are therefore treated as a subset, and
+// reads that exceed it as additional. Getting this wrong understates the hit
+// rate badly — a session running at 96% displayed as 49%.
+func (u Usage) PromptTokens() int { return PromptTotal(u.InputTokens, u.CacheRead, u.CacheWrite) }
+
+// CacheHitRate is the fraction of the prompt served from cache, 0 to 1. It is
+// the number worth watching: an agent loop that stops hitting the cache costs
+// several times one that keeps hitting it.
+func (u Usage) CacheHitRate() float64 { return HitRate(u.InputTokens, u.CacheRead, u.CacheWrite) }
+
+// PromptTotal applies the subset-or-additional rule to raw counts, for callers
+// holding stored columns rather than a Usage.
+func PromptTotal(inputTokens, cacheRead, cacheWrite int) int {
+	cached := cacheRead + cacheWrite
+	if cached <= inputTokens {
+		return inputTokens
+	}
+	return inputTokens + cached
+}
+
+// HitRate applies the same rule. Zero reads is zero, never a division by zero.
+func HitRate(inputTokens, cacheRead, cacheWrite int) float64 {
+	if cacheRead <= 0 {
+		return 0
+	}
+	total := PromptTotal(inputTokens, cacheRead, cacheWrite)
+	if total == 0 {
+		return 0
+	}
+	return float64(cacheRead) / float64(total)
+}
+
 // Request is one inference call.
 type Request struct {
 	System    string

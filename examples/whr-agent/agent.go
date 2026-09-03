@@ -41,6 +41,7 @@ import (
 	"github.com/webhookrelay/agent-server-harness/playbooks"
 	"github.com/webhookrelay/agent-server-harness/sessionstore"
 	"github.com/webhookrelay/agent-server-harness/subagents"
+	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 	knowledgetools "github.com/webhookrelay/agent-server-harness/tools/knowledge"
 	webtools "github.com/webhookrelay/agent-server-harness/tools/web"
 	"github.com/webhookrelay/agent-server-harness/workspace"
@@ -70,6 +71,30 @@ type Config struct {
 	// host decides whether the tool exists, the grant decides whether this
 	// session may call it.
 	Destructive bool
+
+	// Connections registers the cloud tools: stored AWS/GCP/Azure credentials,
+	// and the queue, topic, storage, email and chat routes built on them.
+	//
+	// Opting in grants the connections domain, because the presets predate it
+	// — see CodeMode for the same reasoning. It grants see and change, not
+	// drop: deleting a connection breaks every route built on it, so that
+	// stays behind Destructive and a custodian grant, like every other delete.
+	Connections bool
+
+	// CodeMode registers code_execute and code_docs: one JavaScript program
+	// running many tool calls, instead of one call per turn.
+	//
+	// Opt-in on purpose. It is the only way the agent runs code in this
+	// process, and the carve-out is narrow — goja with no host bindings but
+	// the kit itself, so every in-program call still passes the grant check
+	// and the guard chain. The calling convention changes; the authority does
+	// not.
+	//
+	// It earns its place on questions that correlate a lot of state: "which
+	// functions is nothing using" reads 130 buckets and 100 functions to
+	// return one short list. As tool calls that is a context window of JSON
+	// paged through the model; as a program it is one result.
+	CodeMode bool
 
 	// Playbooks are the runtime guides that teach the agent to drive the
 	// product, loaded by the host from a checkout of webhookrelay/skills. Nil
@@ -137,6 +162,20 @@ func New(cfg Config) (*Agent, error) {
 	if grant.Empty() {
 		grant = harness.Assistant
 	}
+	if cfg.Connections {
+		grant = grant.Plus(harness.Need(relay.DomainConnections, harness.See|harness.Change))
+		if cfg.Destructive {
+			grant = grant.Plus(harness.Need(relay.DomainConnections, harness.Drop))
+		}
+	}
+	if cfg.CodeMode {
+		// The presets predate the code domain and do not mention it, so a kit
+		// carrying code_execute under an unwidened grant would register the
+		// tool and never show it (invariant 4). Opting in is the host saying
+		// this session may run programs; what those programs can reach is
+		// still the session grant, unchanged.
+		grant = grant.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -167,14 +206,22 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 
-	baseKit, err := harness.NewKit(
-		relay.Tools(cfg.API, relay.Options{Destructive: cfg.Destructive}),
+	groups := [][]harness.Tool{
+		relay.Tools(cfg.API, relay.Options{
+			Destructive: cfg.Destructive, Connections: cfg.Connections,
+		}),
 		docs.Tools(docs.Options{}),
 		knowledge.Tools(),
 		webtools.Tools(webtools.Options{ExaAPIKey: cfg.ExaAPIKey}),
 		workspace.Tools(notes),
 		guides.Tools(),
-	)
+	}
+	var code *codemode.Group
+	if cfg.CodeMode {
+		code = codemode.New(codemode.Options{})
+		groups = append(groups, code.Tools())
+	}
+	baseKit, err := harness.NewKit(groups...)
 	if err != nil {
 		return nil, fmt.Errorf("whragent: assembling the base kit: %w", err)
 	}
@@ -201,6 +248,13 @@ func New(cfg Config) (*Agent, error) {
 	var compact *harness.CompactPolicy
 	if cfg.ContextTokens > 0 {
 		compact = &harness.CompactPolicy{ContextTokens: cfg.ContextTokens}
+	}
+
+	// The code-mode guide only goes in the prompt when the tools exist; a
+	// convention for tools the model cannot see is wasted prefix.
+	var extra string
+	if cfg.CodeMode {
+		extra = codemode.PromptGuide
 	}
 
 	budget := cfg.Budget
@@ -248,6 +302,13 @@ func New(cfg Config) (*Agent, error) {
 	}
 	kit = kit.Guarded(guards...)
 
+	if code != nil {
+		// Bind the finished, guarded kit. Binding the pre-guard one would let a
+		// program skip the chain — the timeout, the output limit and the audit
+		// record — while still passing the grant check inside Kit.Run.
+		code.Bind(kit)
+	}
+
 	return &Agent{
 		provider: cfg.Provider,
 		kit:      kit,
@@ -257,6 +318,7 @@ func New(cfg Config) (*Agent, error) {
 			Playbooks: guides.Refs(),
 			Workspace: true,
 			Identity:  identity,
+			Extra:     extra,
 		}),
 		notes:     notes,
 		guides:    guides,

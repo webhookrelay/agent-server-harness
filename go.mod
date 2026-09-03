@@ -9,7 +9,7 @@ require (
 	github.com/prometheus/client_golang v1.24.1
 	github.com/spf13/afero v1.15.0
 	github.com/stretchr/testify v1.12.1
-	github.com/webhookrelay/webhookrelay-go v0.6.0
+	github.com/webhookrelay/webhookrelay-go v0.6.1-0.20260903102042-dedf5418ccc4
 	gopkg.in/yaml.v3 v3.0.1
 	gorm.io/driver/postgres v1.6.2
 	gorm.io/gorm v1.31.2

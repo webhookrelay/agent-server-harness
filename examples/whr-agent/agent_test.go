@@ -18,6 +18,7 @@ import (
 	"github.com/webhookrelay/agent-server-harness/harnesstest"
 	"github.com/webhookrelay/agent-server-harness/playbooks"
 	"github.com/webhookrelay/agent-server-harness/sessionstore"
+	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 )
 
 // build assembles the real agent. Nothing here calls out: a dummy key is
@@ -240,4 +241,51 @@ func drain(t *testing.T, conv *whragent.Conversation) {
 		}
 	}
 	t.Fatal("the turn ended without EventDone")
+}
+
+// Code mode is opt-in, and opting in has to grant the code domain: the presets
+// predate that domain, so a kit carrying code_execute under an unwidened grant
+// would register the tool and never show it to the model (invariant 4).
+func TestCodeModeIsAbsentUnlessRequested(t *testing.T) {
+	plain := build(t, whragent.Config{})
+	require.NotContains(t, toolNames(plain.Kit().Tools()), "code_execute")
+	require.False(t, plain.Grant().Permits(harness.Need(codemode.Domain, harness.Run)))
+
+	coded := build(t, whragent.Config{CodeMode: true})
+	names := toolNames(coded.Kit().Available(coded.Grant()))
+	require.Contains(t, names, "code_execute")
+	require.Contains(t, names, "code_docs")
+}
+
+// Opting in must not widen what a program can reach. The calling convention
+// changes; the authority does not.
+func TestCodeModeDoesNotWidenAnythingElse(t *testing.T) {
+	plain := build(t, whragent.Config{Grant: harness.Advisor})
+	coded := build(t, whragent.Config{Grant: harness.Advisor, CodeMode: true})
+
+	for _, scope := range []harness.Scope{
+		harness.Need(harness.DomainRouting, harness.Change),
+		harness.Need(harness.DomainFunctions, harness.Change),
+		harness.Need(harness.DomainRouting, harness.Drop),
+	} {
+		require.Equal(t, plain.Grant().Permits(scope), coded.Grant().Permits(scope),
+			"code mode changed %s", scope)
+	}
+	// And an advisor's programs still cannot mutate.
+	require.False(t, coded.Grant().Permits(harness.Need(harness.DomainRouting, harness.Change)))
+}
+
+// The convention only belongs in the prompt when the tools exist: a guide for
+// tools the model cannot see is wasted cache prefix on every single call.
+func TestTheCodeModeGuideTracksTheTools(t *testing.T) {
+	require.NotContains(t, build(t, whragent.Config{}).Prompt(), "code_execute")
+	require.Contains(t, build(t, whragent.Config{CodeMode: true}).Prompt(), "code_execute")
+}
+
+func toolNames(tools []harness.Tool) []string {
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	return names
 }
