@@ -96,6 +96,34 @@ func Need(d Domain, a Access) Scope { return Scope{Domain: d, Access: a} }
 
 func (s Scope) String() string { return string(s.Domain) + ":" + s.Access.String() }
 
+// ParseScope reads the form String writes — "routing:change",
+// "functions:see+change+run" — so a host can carry a scope through a wire
+// format: an approval endpoint receives the exact Needs string from an
+// EventRefused and turns it back into the Scope to Widen by. The domain is
+// not validated against a known list, because domains are open (a tool
+// package may declare its own); the access names are, so a typo cannot
+// silently widen nothing.
+func ParseScope(text string) (Scope, error) {
+	domain, access, ok := strings.Cut(strings.TrimSpace(text), ":")
+	if !ok || domain == "" || access == "" {
+		return Scope{}, fmt.Errorf("scope %q is not domain:access", text)
+	}
+	var mask Access
+	for _, name := range strings.Split(access, "+") {
+		found := false
+		for _, an := range accessNames {
+			if an.name == name {
+				mask |= an.bit
+				found = true
+			}
+		}
+		if !found {
+			return Scope{}, fmt.Errorf("scope %q: unknown access %q", text, name)
+		}
+	}
+	return Scope{Domain: Domain(domain), Access: mask}, nil
+}
+
 // describe renders the scope as a sentence fragment, e.g. "changing routing".
 func (s Scope) describe() string {
 	return fmt.Sprintf("%s %s", s.Access.verbs(), s.Domain)
