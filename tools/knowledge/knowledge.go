@@ -200,20 +200,20 @@ func compactIndex(body string) string {
 		return body
 	}
 	var b strings.Builder
-	lastBlank := true
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trimmed, "#"):
-			if !lastBlank {
+		if strings.HasPrefix(trimmed, "#") {
+			if b.Len() > 0 {
 				b.WriteString("\n")
 			}
 			b.WriteString(trimmed + "\n")
-			lastBlank = false
-		case markdownLink.MatchString(trimmed):
-			loc := markdownLink.FindStringIndex(trimmed)
+			continue
+		}
+		// Every link on the line survives — an entry like
+		// "[Title](page) — see also [API ref](ref)" authorizes both pages,
+		// and dropping the second would make it unreachable via the tool.
+		for _, loc := range markdownLink.FindAllStringIndex(trimmed, -1) {
 			b.WriteString("- " + trimmed[loc[0]:loc[1]] + "\n")
-			lastBlank = false
 		}
 	}
 	return strings.TrimSpace(b.String())

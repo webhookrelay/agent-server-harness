@@ -88,4 +88,11 @@ func TestCompactIndexKeepsHeadingsAndLinksDropsProse(t *testing.T) {
 	// An index with no links at all is not a catalog; pass it through so the
 	// model can see why every knowledge_read will be rejected.
 	require.Equal(t, "just prose, no links", compactIndex("just prose, no links"))
+
+	// Every link on a line survives, not just the first — the raw index
+	// authorizes them all, so the compacted view must keep them reachable.
+	multi := "- [API](https://example.com/api.md) — see also [Changelog](https://example.com/changelog.md)"
+	require.Equal(t,
+		"- [API](https://example.com/api.md)\n- [Changelog](https://example.com/changelog.md)",
+		compactIndex(multi))
 }
