@@ -128,6 +128,20 @@ func (u UsageTotals) CacheHitRate() float64 {
 	return llm.HitRate(u.InputTokens, u.CacheRead, u.CacheWrite)
 }
 
+// EffectivePromptTokens is the prompt weighted by what it costs: cache reads
+// at one tenth, the rest at full weight (llm.EffectivePromptTotal).
+func (u UsageTotals) EffectivePromptTokens() int {
+	return llm.EffectivePromptTotal(u.InputTokens, u.CacheRead, u.CacheWrite)
+}
+
+// EffectiveTokens is the turn's cost-weighted total — effective prompt plus
+// output. This is the number Budget.MaxTokens meters and the one a host
+// should charge against a quota; PromptTokens remains the raw context volume
+// for telemetry.
+func (u UsageTotals) EffectiveTokens() int {
+	return u.EffectivePromptTokens() + u.OutputTokens
+}
+
 // UsageTotals is cumulative spend for a turn.
 type UsageTotals struct {
 	InputTokens  int `json:"input_tokens"`

@@ -72,3 +72,27 @@ func TestCatalogRejectsPrivateRootsWithTheDefaultClient(t *testing.T) {
 	_, err := New(Options{Sources: []Source{{Name: "product", IndexURL: "https://127.0.0.1/llms.txt"}}})
 	require.ErrorContains(t, err, "not public")
 }
+
+
+// A big llms.txt is mostly per-link descriptions the model rereads on every
+// round trip of a turn; the index tool strips them down to headings and bare
+// links, which is all knowledge_read needs.
+func TestCompactIndexKeepsHeadingsAndLinksDropsProse(t *testing.T) {
+	body := "# Site\n\nSome intro prose that only pads the context.\n\n## Docs\n\n" +
+		"- [Functions](https://example.com/docs/functions.md): Long description of functions that repeats the title.\n" +
+		"- [Tunnels](https://example.com/docs/tunnels.md): More words.\n\n" +
+		"Trailing prose.\n"
+	got := compactIndex(body)
+	require.Equal(t, "# Site\n\n## Docs\n- [Functions](https://example.com/docs/functions.md)\n- [Tunnels](https://example.com/docs/tunnels.md)", got)
+
+	// An index with no links at all is not a catalog; pass it through so the
+	// model can see why every knowledge_read will be rejected.
+	require.Equal(t, "just prose, no links", compactIndex("just prose, no links"))
+
+	// Every link on a line survives, not just the first — the raw index
+	// authorizes them all, so the compacted view must keep them reachable.
+	multi := "- [API](https://example.com/api.md) — see also [Changelog](https://example.com/changelog.md)"
+	require.Equal(t,
+		"- [API](https://example.com/api.md)\n- [Changelog](https://example.com/changelog.md)",
+		compactIndex(multi))
+}

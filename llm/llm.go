@@ -189,6 +189,25 @@ func PromptTotal(inputTokens, cacheRead, cacheWrite int) int {
 	return inputTokens + cached
 }
 
+// EffectivePromptTotal weights the prompt by what it approximately costs:
+// tokens served from cache count at one tenth, everything else at full
+// weight. An agent loop resends its whole context every round trip, so a raw
+// prompt count grows with iterations × context size even when nearly all of
+// it is cache hits; budgets and quotas that used the raw count cut off
+// tool-heavy turns that had barely spent anything. The 10x discount tracks
+// the cached-read pricing of both providers closely enough for budgeting.
+func EffectivePromptTotal(inputTokens, cacheRead, cacheWrite int) int {
+	total := PromptTotal(inputTokens, cacheRead, cacheWrite)
+	if cacheRead <= 0 {
+		return total
+	}
+	if cacheRead > total {
+		// Malformed counts; discount everything rather than going negative.
+		cacheRead = total
+	}
+	return total - cacheRead + cacheRead/10
+}
+
 // HitRate applies the same rule. Zero reads is zero, never a division by zero.
 func HitRate(inputTokens, cacheRead, cacheWrite int) float64 {
 	if cacheRead <= 0 {

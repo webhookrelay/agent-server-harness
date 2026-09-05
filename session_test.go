@@ -317,6 +317,37 @@ func TestSessionStopsAtTokenBudget(t *testing.T) {
 	}
 }
 
+// A turn that rereads a large cached context on every round trip must not be
+// charged full price for each reread: the budget meters effective tokens,
+// with cache reads discounted 10x. Counting raw tokens here (~545k) would cut
+// the turn off after two iterations; the effective spend (~75k) fits.
+func TestTokenBudgetDiscountsCacheReads(t *testing.T) {
+	cached := llm.Usage{InputTokens: 60_000, CacheRead: 58_000, OutputTokens: 500}
+	turns := make([]*llm.Response, 0, 9)
+	for i := 0; i < 8; i++ {
+		turn := toolTurn("call", "reader", `{}`)
+		turn.Usage = cached
+		turns = append(turns, turn)
+	}
+	done := textTurn("done")
+	done.Usage = cached
+	turns = append(turns, done)
+	prov := &fakeProvider{turns: turns}
+
+	budget := DefaultBudget()
+	budget.MaxTokens = 100_000
+	events := runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
+	}, budget, "reread the world")
+
+	if lastEvent(events).Reason == StopCauseTokenBudget {
+		t.Fatal("cache-read-heavy turn was cut off by the token budget")
+	}
+	if prov.calls != 9 {
+		t.Errorf("expected all 9 scripted turns to run, got %d", prov.calls)
+	}
+}
+
 // A turn cut off at the output limit may carry a half-written tool call.
 // Executing it would act on arguments the model never finished choosing.
 func TestTruncatedTurnDoesNotExecuteItsToolCalls(t *testing.T) {

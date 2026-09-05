@@ -57,3 +57,16 @@ func TestCacheAccountingHandlesBothProviderConventions(t *testing.T) {
 	require.Zero(t, Usage{InputTokens: 500}.CacheHitRate())
 	require.Equal(t, 500, Usage{InputTokens: 500}.PromptTokens())
 }
+
+// Effective accounting discounts cache reads 10x so a budget meters cost, not
+// context volume — and it must land on the same answer under both provider
+// conventions, exactly like PromptTotal.
+func TestEffectivePromptTotalDiscountsCacheReads(t *testing.T) {
+	// 70,800-token prompt, 68,000 served from cache: 2,800 fresh + 6,800.
+	require.Equal(t, 9_600, EffectivePromptTotal(70_800, 68_000, 0), "openai convention")
+	require.Equal(t, 9_600, EffectivePromptTotal(2_800, 68_000, 0), "anthropic convention")
+	// No cache involvement: effective equals the raw prompt.
+	require.Equal(t, 500, EffectivePromptTotal(500, 0, 0))
+	// Cache writes are not discounted; they cost more than fresh input, not less.
+	require.Equal(t, 70_800, EffectivePromptTotal(2_800, 0, 68_000))
+}
