@@ -624,7 +624,7 @@ reason and a sentence telling the user the work is unfinished.
 ```go
 harness.Budget{
     MaxIterations:   24,               // model round trips per turn
-    MaxTokens:       400_000,          // cumulative, per turn
+    MaxTokens:       400_000,          // cumulative effective tokens per turn (cache reads count at 10%)
     MaxOutputTokens: 16_000,           // per response
     TurnTimeout:     5 * time.Minute,
     PerToolTimeout:  20 * time.Second, // enforced by the LimitDuration guard

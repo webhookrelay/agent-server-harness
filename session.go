@@ -19,7 +19,11 @@ import (
 type Budget struct {
 	// MaxIterations caps model round trips per turn.
 	MaxIterations int
-	// MaxTokens caps cumulative tokens per turn across all round trips.
+	// MaxTokens caps cumulative effective tokens per turn across all round
+	// trips: cache reads count at one tenth, uncached prompt and output at
+	// full weight (UsageTotals.EffectiveTokens). Metering raw tokens instead
+	// would charge the whole resent context every round trip and cut off a
+	// tool-heavy turn after a handful of cache-hit iterations.
 	MaxTokens int
 	// PerToolTimeout bounds a single tool call. Enforced by the LimitDuration
 	// guard, which NewSession does not install for you — a host that wants it
@@ -615,8 +619,9 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			s.log.Warn("iteration budget exhausted", "max", s.budget.MaxIterations)
 			return StopCauseMaxIter, false
 		}
-		if totals.InputTokens+totals.OutputTokens >= s.budget.MaxTokens {
-			s.log.Warn("token budget exhausted", "max", s.budget.MaxTokens, "spent", totals.InputTokens+totals.OutputTokens)
+		if spent := totals.EffectiveTokens(); spent >= s.budget.MaxTokens {
+			s.log.Warn("token budget exhausted", "max", s.budget.MaxTokens,
+				"spent", spent, "raw", totals.InputTokens+totals.OutputTokens)
 			return StopCauseTokenBudget, false
 		}
 		totals.Iterations = iteration

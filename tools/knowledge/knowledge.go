@@ -185,7 +185,38 @@ func (c *Catalog) index(ctx context.Context, args json.RawMessage) (harness.Outp
 	if err != nil {
 		return harness.Problem("Could not read knowledge source %s: %v", src.name, err), nil
 	}
-	return harness.Say(untrusted(src.index.String(), body)).As("read %s knowledge index", src.name), nil
+	return harness.Say(untrusted(src.index.String(), compactIndex(body))).As("read %s knowledge index", src.name), nil
+}
+
+// compactIndex reduces an llms.txt-style catalog to what knowledge_read
+// needs: headings for orientation and one "[title](url)" line per link, with
+// per-link descriptions and prose dropped. A large site's index runs to tens
+// of kilobytes of descriptions the model rereads on every round trip of the
+// turn; the titles alone are enough to pick a page. An index with no links at
+// all is returned verbatim — it isn't a catalog, and hiding its content would
+// hide the reason knowledge_read rejects every URL.
+func compactIndex(body string) string {
+	if !markdownLink.MatchString(body) {
+		return body
+	}
+	var b strings.Builder
+	lastBlank := true
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "#"):
+			if !lastBlank {
+				b.WriteString("\n")
+			}
+			b.WriteString(trimmed + "\n")
+			lastBlank = false
+		case markdownLink.MatchString(trimmed):
+			loc := markdownLink.FindStringIndex(trimmed)
+			b.WriteString("- " + trimmed[loc[0]:loc[1]] + "\n")
+			lastBlank = false
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (c *Catalog) read(ctx context.Context, args json.RawMessage) (harness.Output, error) {
