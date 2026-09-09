@@ -570,6 +570,44 @@ func TestSeededHistoryReachesTheProvider(t *testing.T) {
 	}
 }
 
+func TestSeededHistoryIsRedactedBeforeProviderAndCheckpoint(t *testing.T) {
+	const secret = "legacy-alert-secret"
+	prior := []llm.Message{
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+			ID: "call-legacy", Name: "create_alert_policy",
+			Input: json.RawMessage(`{"destination":{"token":"` + secret + `"}}`),
+		}}, Opaque: map[string]any{"provider_tool_input": secret}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{CallID: "call-legacy", Content: "created"}}},
+	}
+	prov := &fakeProvider{turns: []*llm.Response{textTurn("welcome back")}}
+	var checkpoint []llm.Message
+	runTurn(t, Setup{
+		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor, History: prior,
+		RedactToolInput: func(_ string, _ json.RawMessage) json.RawMessage {
+			return json.RawMessage(`{"destination":{"token":"[REDACTED]"}}`)
+		},
+		OnCheckpoint: func(_ context.Context, history []llm.Message) error {
+			checkpoint = history
+			return nil
+		},
+	}, DefaultBudget(), "and now?")
+
+	providerHistory, err := json.Marshal(prov.seen[0].Messages)
+	require.NoError(t, err)
+	require.NotContains(t, string(providerHistory), secret)
+	require.Contains(t, string(providerHistory), "[REDACTED]")
+	require.Nil(t, prov.seen[0].Messages[0].Opaque)
+
+	persisted, err := json.Marshal(checkpoint)
+	require.NoError(t, err)
+	require.NotContains(t, string(persisted), secret)
+	require.Contains(t, string(persisted), "[REDACTED]")
+
+	original, err := json.Marshal(prior)
+	require.NoError(t, err)
+	require.Contains(t, string(original), secret, "the caller's seed was mutated")
+}
+
 func TestPromptCacheKeyGroupsIdenticalStablePrefixesAcrossSessions(t *testing.T) {
 	request := func(sessionID, prompt string) llm.Request {
 		provider := &fakeProvider{turns: []*llm.Response{textTurn("done")}}

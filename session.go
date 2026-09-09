@@ -320,6 +320,11 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 		// running conversation.
 		history: append([]llm.Message(nil), setup.History...),
 	}
+	// A resumed transcript may predate the host's redaction policy. Sanitize it
+	// before the first checkpoint or provider request so legacy tool arguments
+	// cannot be disclosed again. Provider-specific replay blocks are never
+	// required across sessions and may contain the original arguments.
+	s.history = s.persistenceHistory(s.history)
 	for _, prompt := range recovered {
 		s.in <- prompt
 		s.queued++
@@ -855,18 +860,20 @@ func (s *Session) visibleMessage(message llm.Message) llm.Message {
 	return message
 }
 
-// persistenceHistory removes live provider replay blocks before history
-// reaches a host callback. Those opaque blocks can contain an original copy of
-// tool arguments, while the neutral calls beside them are already redacted.
+// persistenceHistory redacts every neutral tool call and removes live provider
+// replay blocks before history reaches a host callback. Reapplying the host's
+// policy is deliberate: seeded history may have been stored by an older
+// process before redaction was configured. Opaque blocks can also contain an
+// original copy of tool arguments and are only valid inside the live session
+// that received them.
 func (s *Session) persistenceHistory(history []llm.Message) []llm.Message {
 	visible := append([]llm.Message(nil), history...)
 	if s.setup.RedactToolInput == nil {
 		return visible
 	}
 	for i := range visible {
-		if len(visible[i].ToolCalls) > 0 {
-			visible[i].Opaque = nil
-		}
+		visible[i] = s.visibleMessage(visible[i])
+		visible[i].Opaque = nil
 	}
 	return visible
 }
