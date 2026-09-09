@@ -176,7 +176,7 @@ func TestSessionRunsToolsAndFeedsResultsBack(t *testing.T) {
 	}
 }
 
-func TestSessionRedactsToolInputOutsideExecution(t *testing.T) {
+func TestSessionRedactsToolInputOutsideRequiredProviderReplay(t *testing.T) {
 	const secret = "sk-sensitive"
 	var executed json.RawMessage
 	tool := Tool{
@@ -188,11 +188,13 @@ func TestSessionRedactsToolInputOutsideExecution(t *testing.T) {
 		},
 	}
 	var checkpoints [][]llm.Message
+	var finalHistory []llm.Message
+	opaque := map[string]any{"provider_tool_input": secret}
 	prov := &fakeProvider{turns: []*llm.Response{
 		toolTurn("call-1", tool.Name, `{"api_key":"`+secret+`","name":"primary"}`),
 		textTurn("done"),
 	}}
-	prov.turns[0].Message.Opaque = map[string]any{"provider_tool_input": secret}
+	prov.turns[0].Message.Opaque = opaque
 	events := runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, tool), Grant: Advisor,
 		RedactToolInput: func(_ string, _ json.RawMessage) json.RawMessage {
@@ -201,6 +203,9 @@ func TestSessionRedactsToolInputOutsideExecution(t *testing.T) {
 		OnCheckpoint: func(_ context.Context, history []llm.Message) error {
 			checkpoints = append(checkpoints, history)
 			return nil
+		},
+		OnTurn: func(history []llm.Message, _ StopCause, _ UsageTotals) {
+			finalHistory = history
 		},
 	}, DefaultBudget(), "store this")
 
@@ -211,7 +216,7 @@ func TestSessionRedactsToolInputOutsideExecution(t *testing.T) {
 	for _, request := range prov.seen[1:] {
 		for _, message := range request.Messages {
 			if len(message.ToolCalls) > 0 {
-				require.Nil(t, message.Opaque, "provider-specific replay retained the original tool arguments")
+				require.Equal(t, opaque, message.Opaque, "required provider replay data was not preserved in memory")
 			}
 			for _, call := range message.ToolCalls {
 				require.NotContains(t, string(call.Input), secret, "a later provider request exposed a tool credential")
@@ -223,6 +228,9 @@ func TestSessionRedactsToolInputOutsideExecution(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, string(encoded), secret, "a checkpoint exposed a tool credential")
 	}
+	encoded, err := json.Marshal(finalHistory)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), secret, "final persisted history exposed a tool credential")
 }
 
 func TestToolInputRedactionFailsClosed(t *testing.T) {
@@ -238,11 +246,15 @@ func TestToolInputRedactionFailsClosed(t *testing.T) {
 	}
 }
 
-func TestVisibleMessagePreservesOpaquePayloadWhenToolInputIsUnchanged(t *testing.T) {
+func TestVisibleMessagePreservesOpaquePayloadWhenToolInputIsSemanticallyUnchanged(t *testing.T) {
 	opaque := map[string]any{"thinking": "signed-provider-block"}
-	input := json.RawMessage(`{"name":"orders"}`)
+	input := json.RawMessage(`{ "z": 1, "a": 2 }`)
 	session := &Session{setup: Setup{RedactToolInput: func(_ string, value json.RawMessage) json.RawMessage {
-		return value
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(value, &decoded))
+		rematerialized, err := json.Marshal(decoded)
+		require.NoError(t, err)
+		return rematerialized
 	}}}
 
 	visible := session.visibleMessage(llm.Message{

@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -99,10 +98,13 @@ type Setup struct {
 	// Retries bounds provider retries on transient failures. Zero means 2.
 	Retries int
 
-	// RedactToolInput removes secrets from tool arguments before they reach
-	// events, persisted history, or later provider requests. The original
-	// arguments are still passed to the tool exactly once. A redactor that
-	// panics or returns invalid JSON fails closed to a fully redacted object.
+	// RedactToolInput removes secrets from neutral tool arguments before they
+	// reach events or persisted history. The original arguments are still
+	// passed to the tool exactly once. Provider-owned opaque replay stays only
+	// in the live session because some providers require signed response blocks
+	// to be echoed verbatim; it is stripped from checkpoints and OnTurn history.
+	// A redactor that panics or returns invalid JSON fails closed to a fully
+	// redacted object.
 	RedactToolInput func(tool string, input json.RawMessage) json.RawMessage
 
 	// Compact enables context compaction. Nil disables it: the harness does
@@ -587,7 +589,7 @@ func (s *Session) turn(admitted AdmittedPrompt) {
 		s.emit(Event{Type: EventText, Text: msg})
 	}
 	if s.setup.OnTurn != nil {
-		s.setup.OnTurn(append([]llm.Message(nil), s.history...), cause, totals)
+		s.setup.OnTurn(s.persistenceHistory(s.history), cause, totals)
 	}
 	if s.setup.Admissions != nil {
 		if err := s.setup.Admissions.Settle(context.WithoutCancel(s.ctx), admitted.ID, cause); err != nil {
@@ -805,6 +807,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		callCtx := withChildHost(ctx, &childHost{
 			registry: s.children, emit: s.emit, tool: call.Name,
 			callID: call.ID, turnID: s.currentTurnID, iteration: iteration,
+			redactToolInput: s.setup.RedactToolInput,
 		})
 		out := s.setup.Kit.Run(callCtx, Call{
 			Tool: call.Name, Args: call.Input, Grant: s.grant,
@@ -846,21 +849,26 @@ func (s *Session) visibleMessage(message llm.Message) llm.Message {
 		return message
 	}
 	message.ToolCalls = append([]llm.ToolCall(nil), message.ToolCalls...)
-	redacted := false
 	for i := range message.ToolCalls {
-		original := message.ToolCalls[i].Input
 		message.ToolCalls[i].Input = s.visibleToolInput(message.ToolCalls[i])
-		redacted = redacted || !bytes.Equal(original, message.ToolCalls[i].Input)
-	}
-	if redacted {
-		// Provider-specific replay payloads can contain their own copy of the
-		// original tool arguments. Rebuild this turn from its neutral fields so
-		// the redacted calls are the only representation that survives. Keep the
-		// opaque payload for unchanged calls because providers such as Anthropic
-		// require thinking and signature blocks to be replayed verbatim.
-		message.Opaque = nil
 	}
 	return message
+}
+
+// persistenceHistory removes live provider replay blocks before history
+// reaches a host callback. Those opaque blocks can contain an original copy of
+// tool arguments, while the neutral calls beside them are already redacted.
+func (s *Session) persistenceHistory(history []llm.Message) []llm.Message {
+	visible := append([]llm.Message(nil), history...)
+	if s.setup.RedactToolInput == nil {
+		return visible
+	}
+	for i := range visible {
+		if len(visible[i].ToolCalls) > 0 {
+			visible[i].Opaque = nil
+		}
+	}
+	return visible
 }
 
 func (s *Session) visibleToolInput(call llm.ToolCall) (visible json.RawMessage) {
@@ -914,7 +922,7 @@ func (s *Session) checkpoint(history []llm.Message) error {
 	if s.setup.OnCheckpoint == nil {
 		return nil
 	}
-	return s.setup.OnCheckpoint(context.WithoutCancel(s.ctx), append([]llm.Message(nil), history...))
+	return s.setup.OnCheckpoint(context.WithoutCancel(s.ctx), s.persistenceHistory(history))
 }
 
 func (s *Session) persistenceError(err error) {

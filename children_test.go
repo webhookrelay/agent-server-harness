@@ -120,6 +120,64 @@ func TestChildIsVisibleAndCancellableFromTheHost(t *testing.T) {
 	require.Empty(t, findEvent(t, seen, EventDone).Child)
 }
 
+func TestChildSessionInheritsParentToolInputRedaction(t *testing.T) {
+	const secret = "child-secret"
+	var executed json.RawMessage
+	var events []Event
+	var checkpoints [][]llm.Message
+	redactor := func(_ string, _ json.RawMessage) json.RawMessage {
+		return json.RawMessage(`{"api_key":"[REDACTED]"}`)
+	}
+	registry := newChildRegistry()
+	ctx := withChildHost(t.Context(), &childHost{
+		registry: registry,
+		emit: func(event Event) {
+			events = append(events, event)
+		},
+		redactToolInput: redactor,
+	})
+	child := StartChild(ctx, "store a child credential")
+	tool := Tool{
+		Name: "credential_write", Purpose: "Store a credential.", Params: NoParams(),
+		Needs: Need(DomainDocs, See),
+		Invoke: func(_ context.Context, input json.RawMessage) (Output, error) {
+			executed = append(json.RawMessage(nil), input...)
+			return Say("stored"), nil
+		},
+	}
+	provider := &fakeProvider{turns: []*llm.Response{
+		toolTurn("child-call", tool.Name, `{"api_key":"`+secret+`"}`),
+		textTurn("done"),
+	}}
+	report := child.Run(t.Context(), Setup{
+		Provider: provider, Kit: mustKit(t, tool), Grant: Advisor,
+		Prompt: "you are a child", Logger: quietLogger(),
+		OnCheckpoint: func(_ context.Context, history []llm.Message) error {
+			checkpoints = append(checkpoints, history)
+			return nil
+		},
+	}, Budget{MaxIterations: 4, TurnTimeout: 5 * time.Second}, "store it")
+	child.Finish(report.Status, report.Usage)
+
+	require.Equal(t, StopCauseComplete, report.Status)
+	require.Contains(t, string(executed), secret, "the child tool must receive its original input")
+	toolEvent := findEvent(t, events, EventToolCall, tool.Name)
+	require.NotContains(t, string(toolEvent.Input), secret)
+	require.JSONEq(t, `{"api_key":"[REDACTED]"}`, string(toolEvent.Input))
+	for _, checkpoint := range checkpoints {
+		encoded, err := json.Marshal(checkpoint)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), secret)
+	}
+	for _, request := range provider.seen[1:] {
+		for _, message := range request.Messages {
+			for _, call := range message.ToolCalls {
+				require.NotContains(t, string(call.Input), secret)
+			}
+		}
+	}
+}
+
 func TestChildEventsThatWouldMisleadAHostAreNotForwarded(t *testing.T) {
 	started := make(chan *Child, 1)
 	reported := make(chan Event, 4)

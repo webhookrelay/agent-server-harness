@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -49,6 +50,7 @@ type Child struct {
 	id, task, tool, callID, turnID string
 	startedAt                      time.Time
 	iteration                      int
+	redactToolInput                func(string, json.RawMessage) json.RawMessage
 
 	// emit is nil when the child was started outside a session — a tool under
 	// unit test, or a dispatcher that is not Kit.Run. Reporting is then a
@@ -161,6 +163,9 @@ type ChildReport struct {
 // kit, grant, prompt — and decide how to word the result for the model.
 func (c *Child) Run(ctx context.Context, setup Setup, budget Budget, assignment string) ChildReport {
 	report := ChildReport{Status: StopCauseProviderFail}
+	if setup.RedactToolInput == nil {
+		setup.RedactToolInput = c.redactToolInput
+	}
 	if setup.SessionID == "" {
 		// The id the host is already watching, so a child's log lines and its
 		// rendered progress name the same thing.
@@ -310,6 +315,7 @@ func StartChild(ctx context.Context, task string) *Child {
 		return child
 	}
 	child.tool, child.callID, child.turnID, child.iteration = host.tool, host.callID, host.turnID, host.iteration
+	child.redactToolInput = host.redactToolInput
 	child.emit, child.release = host.emit, host.registry.remove
 	host.registry.add(child)
 	child.emit(Event{
@@ -326,12 +332,13 @@ type childHostKey struct{}
 // off the session: the session goroutine is blocked inside Kit.Run while child
 // goroutines report, so nothing here may touch session state concurrently.
 type childHost struct {
-	registry  *childRegistry
-	emit      func(Event)
-	tool      string
-	callID    string
-	turnID    string
-	iteration int
+	registry        *childRegistry
+	emit            func(Event)
+	tool            string
+	callID          string
+	turnID          string
+	iteration       int
+	redactToolInput func(string, json.RawMessage) json.RawMessage
 }
 
 func withChildHost(ctx context.Context, host *childHost) context.Context {
