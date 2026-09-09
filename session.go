@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -845,13 +846,18 @@ func (s *Session) visibleMessage(message llm.Message) llm.Message {
 		return message
 	}
 	message.ToolCalls = append([]llm.ToolCall(nil), message.ToolCalls...)
+	redacted := false
 	for i := range message.ToolCalls {
+		original := message.ToolCalls[i].Input
 		message.ToolCalls[i].Input = s.visibleToolInput(message.ToolCalls[i])
+		redacted = redacted || !bytes.Equal(original, message.ToolCalls[i].Input)
 	}
-	if s.setup.RedactToolInput != nil {
+	if redacted {
 		// Provider-specific replay payloads can contain their own copy of the
 		// original tool arguments. Rebuild this turn from its neutral fields so
-		// the redacted calls are the only representation that survives.
+		// the redacted calls are the only representation that survives. Keep the
+		// opaque payload for unchanged calls because providers such as Anthropic
+		// require thinking and signature blocks to be replayed verbatim.
 		message.Opaque = nil
 	}
 	return message

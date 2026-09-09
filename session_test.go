@@ -238,6 +238,23 @@ func TestToolInputRedactionFailsClosed(t *testing.T) {
 	}
 }
 
+func TestVisibleMessagePreservesOpaquePayloadWhenToolInputIsUnchanged(t *testing.T) {
+	opaque := map[string]any{"thinking": "signed-provider-block"}
+	input := json.RawMessage(`{"name":"orders"}`)
+	session := &Session{setup: Setup{RedactToolInput: func(_ string, value json.RawMessage) json.RawMessage {
+		return value
+	}}}
+
+	visible := session.visibleMessage(llm.Message{
+		Role:      llm.RoleAssistant,
+		ToolCalls: []llm.ToolCall{{Name: "list_buckets", Input: input}},
+		Opaque:    opaque,
+	})
+
+	require.Equal(t, opaque, visible.Opaque)
+	require.JSONEq(t, string(input), string(visible.ToolCalls[0].Input))
+}
+
 // A denied call must be visible to the user as a denial, not buried as a
 // generic tool error — the agent asked for something it may not do.
 func TestSessionSurfacesRefusalAsItsOwnEvent(t *testing.T) {
