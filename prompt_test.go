@@ -19,7 +19,6 @@ func TestPromptDiscouragesRepeatedReadsAndEphemeralWorkspaceChurn(t *testing.T) 
 	require.Contains(t, prompt, "do not repeat a read or documentation")
 	require.Contains(t, prompt, "list or write scratch files")
 	require.Contains(t, prompt, "do not add optional fields")
-	require.Contains(t, prompt, "One passing realistic example is enough")
 }
 
 // A session that can ask for deletion is told to ask, not to give up: the
@@ -45,4 +44,15 @@ func TestPromptTellsTheAgentDeletionIsApprovable(t *testing.T) {
 	if BuildPrompt(Brief{Grant: Custodian, Askable: Custodian}) != BuildPrompt(Brief{Grant: Custodian}) {
 		t.Error("an askable grant fully covered by the grant must leave the prompt unchanged")
 	}
+}
+
+func TestPromptUsesOnlyHostFunctionGuide(t *testing.T) {
+	guide := "Custom Lua runtime guide"
+	require.NotContains(t, BuildPrompt(Brief{Grant: Assistant}), "JSON.parse")
+	require.NotContains(t, BuildPrompt(Brief{Grant: Advisor, FunctionGuide: guide}), guide)
+	brief := Brief{Grant: Assistant, FunctionGuide: guide, Context: "account context"}
+	prompt := BuildPrompt(brief)
+	require.Equal(t, 1, strings.Count(prompt, guide))
+	require.Less(t, strings.Index(prompt, guide), strings.Index(prompt, brief.Context))
+	require.Equal(t, prompt, BuildPrompt(brief))
 }

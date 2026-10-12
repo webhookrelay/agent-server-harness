@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -96,6 +97,15 @@ type Setup struct {
 	Logger *slog.Logger
 	// Retries bounds provider retries on transient failures. Zero means 2.
 	Retries int
+
+	// RedactToolInput removes secrets from neutral tool arguments before they
+	// reach events or persisted history. The original arguments are still
+	// passed to the tool exactly once. Provider-owned opaque replay stays only
+	// in the live session because some providers require signed response blocks
+	// to be echoed verbatim; it is stripped from checkpoints and OnTurn history.
+	// A redactor that panics or returns invalid JSON fails closed to a fully
+	// redacted object.
+	RedactToolInput func(tool string, input json.RawMessage) json.RawMessage
 
 	// Compact enables context compaction. Nil disables it: the harness does
 	// not guess the model's window. See CompactPolicy.
@@ -310,6 +320,11 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 		// running conversation.
 		history: append([]llm.Message(nil), setup.History...),
 	}
+	// A resumed transcript may predate the host's redaction policy. Sanitize it
+	// before the first checkpoint or provider request so legacy tool arguments
+	// cannot be disclosed again. Provider-specific replay blocks are never
+	// required across sessions and may contain the original arguments.
+	s.history = s.persistenceHistory(s.history)
 	for _, prompt := range recovered {
 		s.in <- prompt
 		s.queued++
@@ -579,7 +594,7 @@ func (s *Session) turn(admitted AdmittedPrompt) {
 		s.emit(Event{Type: EventText, Text: msg})
 	}
 	if s.setup.OnTurn != nil {
-		s.setup.OnTurn(append([]llm.Message(nil), s.history...), cause, totals)
+		s.setup.OnTurn(s.persistenceHistory(s.history), cause, totals)
 	}
 	if s.setup.Admissions != nil {
 		if err := s.setup.Admissions.Settle(context.WithoutCancel(s.ctx), admitted.ID, cause); err != nil {
@@ -668,7 +683,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		totals.CacheWrite += resp.Usage.CacheWrite
 		s.lastUsage = resp.Usage
 
-		s.history = append(s.history, resp.Message)
+		s.history = append(s.history, s.visibleMessage(resp.Message))
 		if err := s.checkpoint(s.history); err != nil {
 			s.persistenceError(err)
 			return StopCauseStoreFail, false
@@ -765,7 +780,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		totals.ToolCalls++
 
 		s.emit(Event{
-			Type: EventToolCall, Tool: call.Name, Input: call.Input, Iteration: iteration,
+			Type: EventToolCall, Tool: call.Name, Input: s.visibleToolInput(call), Iteration: iteration,
 			CallID: call.ID,
 		})
 
@@ -797,6 +812,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		callCtx := withChildHost(ctx, &childHost{
 			registry: s.children, emit: s.emit, tool: call.Name,
 			callID: call.ID, turnID: s.currentTurnID, iteration: iteration,
+			redactToolInput: s.setup.RedactToolInput,
 		})
 		out := s.setup.Kit.Run(callCtx, Call{
 			Tool: call.Name, Args: call.Input, Grant: s.grant,
@@ -831,6 +847,50 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 		}
 	}
 	return results, ""
+}
+
+func (s *Session) visibleMessage(message llm.Message) llm.Message {
+	if len(message.ToolCalls) == 0 {
+		return message
+	}
+	message.ToolCalls = append([]llm.ToolCall(nil), message.ToolCalls...)
+	for i := range message.ToolCalls {
+		message.ToolCalls[i].Input = s.visibleToolInput(message.ToolCalls[i])
+	}
+	return message
+}
+
+// persistenceHistory redacts every neutral tool call and removes live provider
+// replay blocks before history reaches a host callback. Reapplying the host's
+// policy is deliberate: seeded history may have been stored by an older
+// process before redaction was configured. Opaque blocks can also contain an
+// original copy of tool arguments and are only valid inside the live session
+// that received them.
+func (s *Session) persistenceHistory(history []llm.Message) []llm.Message {
+	visible := append([]llm.Message(nil), history...)
+	if s.setup.RedactToolInput == nil {
+		return visible
+	}
+	for i := range visible {
+		visible[i] = s.visibleMessage(visible[i])
+		visible[i].Opaque = nil
+	}
+	return visible
+}
+
+func (s *Session) visibleToolInput(call llm.ToolCall) (visible json.RawMessage) {
+	if s.setup.RedactToolInput == nil {
+		return append(json.RawMessage(nil), call.Input...)
+	}
+	visible = json.RawMessage(`{"redacted":true}`)
+	defer func() {
+		if recover() != nil || !json.Valid(visible) {
+			visible = json.RawMessage(`{"redacted":true}`)
+		}
+		visible = append(json.RawMessage(nil), visible...)
+	}()
+	visible = s.setup.RedactToolInput(call.Name, append(json.RawMessage(nil), call.Input...))
+	return visible
 }
 
 func stoppedResults(calls []llm.ToolCall, cause StopCause) []llm.ToolResult {
@@ -869,7 +929,7 @@ func (s *Session) checkpoint(history []llm.Message) error {
 	if s.setup.OnCheckpoint == nil {
 		return nil
 	}
-	return s.setup.OnCheckpoint(context.WithoutCancel(s.ctx), append([]llm.Message(nil), history...))
+	return s.setup.OnCheckpoint(context.WithoutCancel(s.ctx), s.persistenceHistory(history))
 }
 
 func (s *Session) persistenceError(err error) {

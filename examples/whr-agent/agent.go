@@ -29,6 +29,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/webhookrelay/agent-server-harness/examples/whr-agent/guidance"
 	"log/slog"
 	"time"
 
@@ -283,7 +284,7 @@ func New(cfg Config) (*Agent, error) {
 		Kit:      baseKit,
 		Ceiling:  subagents.DefaultResearchGrant,
 		Prompt: func(childGrant harness.Grant) string {
-			return harness.BuildPrompt(harness.Brief{
+			return harness.BuildPrompt(harness.Brief{FunctionGuide: guidance.FunctionGuide,
 				Grant: childGrant, Playbooks: guides.Refs(), Identity: identity,
 				Extra: subagents.ChildPrompt,
 			})
@@ -313,7 +314,7 @@ func New(cfg Config) (*Agent, error) {
 		provider: cfg.Provider,
 		kit:      kit,
 		grant:    grant,
-		prompt: harness.BuildPrompt(harness.Brief{
+		prompt: harness.BuildPrompt(harness.Brief{FunctionGuide: guidance.FunctionGuide,
 			Grant:     grant,
 			Playbooks: guides.Refs(),
 			Workspace: true,

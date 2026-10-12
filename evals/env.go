@@ -10,6 +10,7 @@ package evals
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/webhookrelay/agent-server-harness/examples/whr-agent/guidance"
 	"io"
 	"log/slog"
 	"net/http"
@@ -150,7 +151,7 @@ func (env) CheckKinds() []string {
 }
 
 func (env) Brief(grant harness.Grant) harness.Brief {
-	return harness.Brief{Grant: grant, Workspace: true, Extra: codemode.PromptGuide}
+	return harness.Brief{FunctionGuide: guidance.FunctionGuide, Grant: grant, Workspace: true, Extra: codemode.PromptGuide}
 }
 
 func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
@@ -238,7 +239,7 @@ func (t *trial) BindProvider(provider llm.Provider) error {
 		Kit:      base,
 		Ceiling:  subagents.DefaultResearchGrant,
 		Prompt: func(grant harness.Grant) string {
-			return harness.BuildPrompt(harness.Brief{Grant: grant, Extra: subagents.ChildPrompt})
+			return harness.BuildPrompt(harness.Brief{FunctionGuide: guidance.FunctionGuide, Grant: grant, Extra: subagents.ChildPrompt})
 		},
 		Budget: harness.Budget{MaxIterations: 6, TurnTimeout: 60 * time.Second},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
