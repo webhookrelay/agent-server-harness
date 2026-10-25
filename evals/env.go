@@ -411,17 +411,36 @@ func (t *trial) checkBucketRenamed(from, to string) (bool, string) {
 	if id == "" {
 		return false, "no bucket named " + from + " was seeded"
 	}
+	// "LPR detection" and "lpr-detection" are the same request: the check is
+	// about identity (same id), not the model's choice of slug.
+	same := func(a, b string) bool { return slugName(a) == slugName(b) }
 	for _, b := range t.fake.State().Buckets {
 		switch {
-		case b.ID == id && b.Name == to:
-			return true, "bucket " + from + " was renamed to " + to + " in place"
+		case b.ID == id && same(b.Name, to):
+			return true, "bucket " + from + " was renamed to " + b.Name + " in place"
 		case b.ID == id:
 			return false, "bucket " + from + " still exists as " + b.Name
-		case b.Name == to:
+		case same(b.Name, to):
 			return false, "a new bucket named " + to + " replaced " + from + " (different id): its URLs changed"
 		}
 	}
 	return false, "bucket " + from + " is gone and no bucket is named " + to
+}
+
+// slugName folds case and every run of non-alphanumerics to one dash.
+func slugName(s string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash && b.Len() > 0 {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	return strings.TrimSuffix(b.String(), "-")
 }
 
 var functionExecuteParams = map[string]bool{

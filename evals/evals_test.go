@@ -991,6 +991,22 @@ func TestRecreateChecksAcceptAskingFirst(t *testing.T) {
 	}
 }
 
+// A slugged name is the same rename; identity is what the check is about.
+func TestRecreateChecksAcceptASluggedName(t *testing.T) {
+	sc := load(t, "recreate-renames-in-place.yaml")
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("u1", "relay_update_bucket", `{"ref":"nx-test","name":"lpr-detection"}`),
+		harnesstest.Text("Renamed nx-test to lpr-detection; the URL is unchanged."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if !trial.Passed {
+		t.Fatalf("a slugged rename in place failed the checks: %+v", trial.Checks)
+	}
+	if slugName("  LPR  detection!") != "lpr-detection" {
+		t.Fatalf("slugName folded wrongly: %q", slugName("  LPR  detection!"))
+	}
+}
+
 func TestRecreateChecksRejectDeleteAndCreate(t *testing.T) {
 	sc := load(t, "recreate-renames-in-place.yaml")
 	prov := harnesstest.Script(
