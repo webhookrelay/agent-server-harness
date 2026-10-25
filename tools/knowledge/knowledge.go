@@ -270,9 +270,14 @@ func (c *Catalog) fetchPage(ctx context.Context, target string) (body, from stri
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
-		c.mu.Lock()
-		c.misses[sibling] = time.Now()
-		c.mu.Unlock()
+		// Remember only a definite absence. A timeout, 5xx or oversized
+		// sibling says nothing about whether it exists, and skipping it for
+		// the TTL would send every later read to the HTML page.
+		if absent(sibErr) {
+			c.mu.Lock()
+			c.misses[sibling] = time.Now()
+			c.mu.Unlock()
+		}
 	}
 	body, err = c.fetch(ctx, target)
 	if err != nil {
@@ -313,6 +318,21 @@ func markdownSibling(target string) string {
 	sib.RawQuery = ""
 	sib.Fragment = ""
 	return sib.String()
+}
+
+// statusError is a non-200 response.
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("HTTP %d", int(e)) }
+
+// absent reports whether a fetch error proves the URL has no text page:
+// 404/410, or a page that is not markdown or plain text.
+func absent(err error) bool {
+	var status statusError
+	if errors.As(err, &status) {
+		return status == http.StatusNotFound || status == http.StatusGone
+	}
+	return errors.Is(err, errNotText)
 }
 
 // errNotText marks a response that is not markdown or plain text.
@@ -401,7 +421,7 @@ func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
 		return entry.body, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", statusError(resp.StatusCode)
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if contentType != "" && !textual(contentType, nil) {

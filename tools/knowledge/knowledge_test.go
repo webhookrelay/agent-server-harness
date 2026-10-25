@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -166,6 +167,51 @@ func TestReadPrefersMarkdownSiblingAndNeverReturnsHTML(t *testing.T) {
 	direct := call(t, kit, "knowledge_read", map[string]any{"source": "product", "url": srv.URL + "/docs/guide.md"})
 	require.True(t, direct.Failed)
 	require.Contains(t, direct.Body, "not an authorized link")
+}
+
+// A transient sibling failure (5xx) is not remembered as a miss: the next
+// read tries the markdown sibling again instead of the oversized HTML page.
+func TestTransientSiblingFailureIsRetried(t *testing.T) {
+	siblingHits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/llms.txt":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("- [Guide](/docs/guide/)\n"))
+		case "/docs/guide.md":
+			siblingHits++
+			if siblingHits == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("# Guide"))
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>big</html>"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	catalog, err := New(Options{Sources: []Source{{Name: "product", IndexURL: srv.URL + "/llms.txt"}}, Client: srv.Client()})
+	require.NoError(t, err)
+	kit, err := harness.NewKit(catalog.Tools())
+	require.NoError(t, err)
+
+	first := call(t, kit, "knowledge_read", map[string]any{"source": "product", "url": srv.URL + "/docs/guide/"})
+	require.True(t, first.Failed, "503 sibling, HTML page: nothing readable yet")
+	second := call(t, kit, "knowledge_read", map[string]any{"source": "product", "url": srv.URL + "/docs/guide/"})
+	require.False(t, second.Failed, second.Body)
+	require.Contains(t, second.Body, "# Guide")
+	require.Equal(t, 2, siblingHits)
+}
+
+func TestAbsentOnlyForDefiniteMisses(t *testing.T) {
+	require.True(t, absent(statusError(http.StatusNotFound)))
+	require.True(t, absent(statusError(http.StatusGone)))
+	require.True(t, absent(errNotText))
+	require.False(t, absent(statusError(http.StatusServiceUnavailable)))
+	require.False(t, absent(statusError(http.StatusTooManyRequests)))
+	require.False(t, absent(context.DeadlineExceeded))
 }
 
 func TestMarkdownSibling(t *testing.T) {

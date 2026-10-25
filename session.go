@@ -144,9 +144,13 @@ type Setup struct {
 	// the host noticed — clean up resources it created for its own testing,
 	// say, or verify a claim — before the turn really ends. If the model then
 	// answers with nothing at all, the notice and the empty reply are dropped
-	// and the earlier reply stands. It runs on the session goroutine: keep it
-	// quick. A panic is treated as an empty return.
-	FinishCheck func(ctx context.Context, turnID string) string
+	// and the earlier reply stands. turn is a copy of the current turn's
+	// messages from its opening user prompt, rebuilt from checkpointed
+	// history on a resumed turn, so a host can derive what the turn did from
+	// it instead of keeping in-memory state a restart would lose. It runs on
+	// the session goroutine: keep it quick. A panic is treated as an empty
+	// return.
+	FinishCheck func(ctx context.Context, turn []llm.Message) string
 	// Admissions makes prompt acceptance durable before Send/Submit returns.
 	// The store is session-bound by the host, so no tenant/account id comes
 	// from a caller or model. Nil preserves the in-memory queue.
@@ -645,7 +649,9 @@ func (s *Session) finishCheck(ctx context.Context) (notice string) {
 			notice = ""
 		}
 	}()
-	return strings.TrimSpace(s.setup.FinishCheck(ctx, s.currentTurnID))
+	start := min(max(s.turnStart, 0), len(s.history))
+	turn := s.persistenceHistory(s.history[start:])
+	return strings.TrimSpace(s.setup.FinishCheck(ctx, turn))
 }
 
 // stepLimitNotice is what the model reads on its final budgeted step. Tools

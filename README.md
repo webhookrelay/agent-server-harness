@@ -337,7 +337,9 @@ rejected. After restart, accepted prompts are queued and running prompts resume
 from checkpointed history without appending the user's request again.
 
 `FinishCheck` lets the host look at a turn just before it ends — for example,
-resources the agent created during the turn and never removed. A non-empty
+resources the agent created during the turn and never removed. It receives
+the turn's messages (rebuilt from the checkpoint on a resumed turn), so the
+host can derive the check from the transcript rather than in-memory state. A non-empty
 notice is appended once (prefixed with `HostNoticePrefix`; hide those messages
 with `IsHostNotice` when rendering history) and the model keeps its tools to
 act on it.

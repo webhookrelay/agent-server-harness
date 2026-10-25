@@ -20,13 +20,13 @@ func TestFinishCheckContinuesTheTurnOnce(t *testing.T) {
 		textTurn("removed the temporary resource"),
 	}}
 	var checks int
-	var gotTurn string
+	var gotTurn []llm.Message
 	var history []llm.Message
 	events := runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
-		FinishCheck: func(_ context.Context, turnID string) string {
+		FinishCheck: func(_ context.Context, turn []llm.Message) string {
 			checks++
-			gotTurn = turnID
+			gotTurn = turn
 			return "you created a temporary resource"
 		},
 		OnTurn: func(h []llm.Message, _ StopCause, _ UsageTotals) { history = h },
@@ -34,7 +34,10 @@ func TestFinishCheckContinuesTheTurnOnce(t *testing.T) {
 
 	require.Equal(t, StopCauseComplete, lastEvent(events).Reason)
 	require.Equal(t, 1, checks, "the check runs once per turn, not after the follow-up")
-	require.NotEmpty(t, gotTurn)
+	// The check sees exactly this turn: the prompt and the reply so far.
+	require.Len(t, gotTurn, 2)
+	require.Equal(t, "do it", gotTurn[0].Text)
+	require.Equal(t, "all done", gotTurn[1].Text)
 	require.True(t, hasText(events, "all done"))
 	require.True(t, hasText(events, "removed the temporary resource"))
 
@@ -58,7 +61,7 @@ func TestFinishCheckEmptyReturnEndsTheTurn(t *testing.T) {
 	var history []llm.Message
 	runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
-		FinishCheck: func(context.Context, string) string { return "  " },
+		FinishCheck: func(context.Context, []llm.Message) string { return "  " },
 		OnTurn:      func(h []llm.Message, _ StopCause, _ UsageTotals) { history = h },
 	}, DefaultBudget(), "do it")
 	require.Equal(t, 1, prov.calls)
@@ -72,7 +75,7 @@ func TestFinishCheckEmptyFollowUpIsDropped(t *testing.T) {
 	var history []llm.Message
 	events := runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
-		FinishCheck: func(context.Context, string) string { return "anything temporary?" },
+		FinishCheck: func(context.Context, []llm.Message) string { return "anything temporary?" },
 		OnTurn:      func(h []llm.Message, _ StopCause, _ UsageTotals) { history = h },
 	}, DefaultBudget(), "do it")
 	require.Equal(t, StopCauseComplete, lastEvent(events).Reason)
@@ -90,7 +93,7 @@ func TestFinishCheckSkippedWhenNoToolStepRemains(t *testing.T) {
 	var checks int
 	runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
-		FinishCheck: func(context.Context, string) string { checks++; return "x" },
+		FinishCheck: func(context.Context, []llm.Message) string { checks++; return "x" },
 	}, budget, "do it")
 	require.Zero(t, checks)
 	require.Equal(t, 1, prov.calls)
@@ -100,7 +103,7 @@ func TestFinishCheckPanicIsContained(t *testing.T) {
 	prov := &fakeProvider{turns: []*llm.Response{textTurn("all done")}}
 	events := runTurn(t, Setup{
 		Provider: prov, Kit: mustKit(t, reader), Grant: Advisor,
-		FinishCheck: func(context.Context, string) string { panic("boom") },
+		FinishCheck: func(context.Context, []llm.Message) string { panic("boom") },
 	}, DefaultBudget(), "do it")
 	require.Equal(t, StopCauseComplete, lastEvent(events).Reason)
 	require.Equal(t, 1, prov.calls)
