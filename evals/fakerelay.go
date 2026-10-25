@@ -29,6 +29,8 @@ type FakeRelay struct {
 
 	apiKey string
 	nextID int
+	// later are seeded buckets that appear before a later turn.
+	later []SeedBucket
 
 	buckets    []*webhookrelay.Bucket
 	functions  []*webhookrelay.Function
@@ -71,20 +73,12 @@ func (f *FakeRelay) seed(seed Seed) error {
 		f.addFunction(sf.Name, driver, sf.Source)
 	}
 	for _, sb := range seed.Buckets {
-		b := f.addBucket(sb.Name, sb.Description)
-		for _, so := range sb.Outputs {
-			fnID := ""
-			if so.Function != "" {
-				fn := f.functionByRef(so.Function)
-				if fn == nil {
-					return fmt.Errorf("evals: seed output %q names unknown function %q", so.Name, so.Function)
-				}
-				fnID = fn.ID
-			}
-			f.addOutput(b, &webhookrelay.Output{
-				Name: so.Name, Destination: so.Destination,
-				Internal: so.Internal, Disabled: so.Disabled, FunctionID: fnID,
-			})
+		if sb.AppearsBeforeTurn > 1 {
+			f.later = append(f.later, sb)
+			continue
+		}
+		if err := f.seedBucket(sb); err != nil {
+			return err
 		}
 	}
 	for _, sc := range seed.Crons {
@@ -111,6 +105,41 @@ func (f *FakeRelay) seed(seed Seed) error {
 		}
 	}
 	return nil
+}
+
+func (f *FakeRelay) seedBucket(sb SeedBucket) error {
+	b := f.addBucket(sb.Name, sb.Description)
+	for _, so := range sb.Outputs {
+		fnID := ""
+		if so.Function != "" {
+			fn := f.functionByRef(so.Function)
+			if fn == nil {
+				return fmt.Errorf("evals: seed output %q names unknown function %q", so.Name, so.Function)
+			}
+			fnID = fn.ID
+		}
+		f.addOutput(b, &webhookrelay.Output{
+			Name: so.Name, Destination: so.Destination,
+			Internal: so.Internal, Disabled: so.Disabled, FunctionID: fnID,
+		})
+	}
+	return nil
+}
+
+// BeforeTurn creates the buckets held back until that turn, as someone
+// using the dashboard between messages would.
+func (f *FakeRelay) BeforeTurn(turn int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := f.later[:0]
+	for _, sb := range f.later {
+		if sb.AppearsBeforeTurn == turn {
+			_ = f.seedBucket(sb) // outputs were validated in Start
+			continue
+		}
+		kept = append(kept, sb)
+	}
+	f.later = kept
 }
 
 // --- state construction ---

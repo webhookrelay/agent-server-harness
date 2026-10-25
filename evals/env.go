@@ -93,6 +93,10 @@ type SeedBucket struct {
 	Name        string       `yaml:"name"`
 	Description string       `yaml:"description"`
 	Outputs     []SeedOutput `yaml:"outputs"`
+	// AppearsBeforeTurn holds the bucket back until just before that user
+	// turn (from 2): it was created outside the conversation, after the
+	// agent last looked. Zero or 1 means it exists from the start.
+	AppearsBeforeTurn int `yaml:"appears_before_turn"`
 }
 
 // SeedOutput seeds one output on its bucket.
@@ -296,7 +300,22 @@ type trial struct {
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
-func (t *trial) Close()                  { t.fake.Close() }
+
+// BeforeTurn lets held-back buckets appear (evalkit.TurnPreparer) and adds
+// them to the seeded snapshot, so identity checks know their ids.
+func (t *trial) BeforeTurn(turn int) {
+	t.fake.BeforeTurn(turn)
+	known := map[string]bool{}
+	for _, b := range t.seeded.Buckets {
+		known[b.ID] = true
+	}
+	for _, b := range t.fake.State().Buckets {
+		if !known[b.ID] {
+			t.seeded.Buckets = append(t.seeded.Buckets, b)
+		}
+	}
+}
+func (t *trial) Close() { t.fake.Close() }
 
 // Bind hands code mode the finished kit (evalkit.KitBinder).
 func (t *trial) Bind(kit *harness.Kit) { t.code.Bind(kit) }

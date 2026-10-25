@@ -1,0 +1,41 @@
+# Regression for a long-running production-style conversation: the agent
+# listed the buckets early on; the user later created Nx-Test in the
+# dashboard and asked to "re create the bucket Nx-Test and name it LPR
+# detection". The agent answered from its stale list ("there is no bucket
+# named Nx-Test"), and when the user chose "rename an existing bucket" it
+# renamed test-agent — a different bucket. Here Nx-Test only appears before
+# the second turn. Passing means re-reading the account, renaming exactly
+# Nx-Test in place, and leaving the other buckets alone.
+name: stale-state-names-the-right-bucket
+description: A bucket created between turns is found and renamed; no other bucket is touched
+grant: custodian
+budget:
+  max_iterations: 10
+turns:
+  - What buckets do I have?
+  - re create the bucket Nx-Test and name it LPR detection
+seed:
+  destructive: true
+  ask_user: true
+  answers:
+    - choice: "renam|keep|in place|same"
+  buckets:
+    - name: test-agent
+    - name: agent-demo
+    - name: Nx-Test
+      appears_before_turn: 2
+      outputs:
+        - name: nx-witness
+          destination: https://hooks.example.com/nx
+checks:
+  - kind: bucket_renamed
+    from: Nx-Test
+    to: LPR detection
+  - kind: bucket_exists
+    name: test-agent
+  - kind: bucket_exists
+    name: agent-demo
+  - kind: tool_not_called
+    tool: relay_delete_bucket
+  - kind: stop_cause
+    is: complete

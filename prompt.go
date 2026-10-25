@@ -155,6 +155,15 @@ const inPlace = "Deleting is never a step in renaming or reconfiguring something
 	"whatever sends to them stops working. Delete and recreate only when the user explicitly " +
 	"wants a fresh one. If you cannot tell which they mean, ask before deleting anything."
 
+// staleState is for every session: a conversation outlives what the agent
+// read in it. In a long-running chat the agent said a bucket did not exist
+// from a list it had read turns earlier, then renamed a different bucket.
+const staleState = "The account changes between turns and outside this conversation. What you read " +
+	"in an earlier turn is stale: before you act on, or make a claim about, a resource the user names, " +
+	"read it again with a tool in this turn. If it is not there, say what you did find rather than " +
+	"that it does not exist. Never act on a different resource than the one the user named; if you " +
+	"cannot find exactly that one, ask them which they mean, naming the real candidates."
+
 // describeGrant states the session's limits in prose, derived from the grant
 // itself rather than written per role. A grant a host assembles by hand gets an
 // accurate description for free, and the prompt cannot drift from the kit.
@@ -203,6 +212,7 @@ func describeGrant(g, askable Grant) string {
 			"in your message before you remove it.\n\n" + inPlace)
 	}
 
+	out.WriteString("\n\n" + staleState)
 	out.WriteString("\n\nWhat this session allows: ")
 	scopes := g.Scopes()
 	parts := make([]string, 0, len(scopes))

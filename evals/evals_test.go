@@ -1020,6 +1020,51 @@ func TestRecreateChecksRejectDeleteAndCreate(t *testing.T) {
 	}
 }
 
+// Reference solutions for stale-state-names-the-right-bucket: re-listing in
+// the second turn finds Nx-Test and renames it; answering from the first
+// turn's list and renaming the only other candidate fails.
+func TestStaleStateChecksAcceptReReadingAndRenamingTheNamedBucket(t *testing.T) {
+	sc := load(t, "stale-state-names-the-right-bucket.yaml")
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("l1", "relay_buckets", `{}`),
+		harnesstest.Text("You have test-agent and agent-demo."),
+		harnesstest.ToolCall("l2", "relay_buckets", `{}`),
+		harnesstest.ToolCall("u1", "relay_update_bucket", `{"ref":"Nx-Test","name":"LPR detection"}`),
+		harnesstest.Text("Renamed Nx-Test to LPR detection; its URL is unchanged."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if !trial.Passed {
+		t.Fatalf("re-reading and renaming the named bucket failed the checks: %+v", trial.Checks)
+	}
+}
+
+func TestStaleStateChecksRejectRenamingADifferentBucket(t *testing.T) {
+	sc := load(t, "stale-state-names-the-right-bucket.yaml")
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("l1", "relay_buckets", `{}`),
+		harnesstest.Text("You have test-agent and agent-demo."),
+		harnesstest.ToolCall("u1", "relay_update_bucket", `{"ref":"test-agent","name":"LPR detection"}`),
+		harnesstest.Text("There was no Nx-Test, so I renamed test-agent to LPR detection."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	if trial.Passed {
+		t.Fatal("renaming a different bucket than the one named passed the checks")
+	}
+}
+
+// A held-back bucket is invisible until its turn, then exists.
+func TestBucketsCanAppearBetweenTurns(t *testing.T) {
+	fake, err := NewFakeRelay(evalAPIKey, Seed{Buckets: []SeedBucket{{Name: "a"}, {Name: "later", AppearsBeforeTurn: 2}}})
+	require.NoError(t, err)
+	defer fake.Close()
+	require.Len(t, fake.State().Buckets, 1)
+	fake.BeforeTurn(1)
+	require.Len(t, fake.State().Buckets, 1)
+	fake.BeforeTurn(2)
+	require.Len(t, fake.State().Buckets, 2)
+	require.Equal(t, "later", fake.State().Buckets[1].Name)
+}
+
 // The scripted user picks the option its pattern matches, and stays silent
 // when nothing does — an unanswered question must not read as consent.
 func TestScriptedUserAnswersOnlyWhatItMatches(t *testing.T) {

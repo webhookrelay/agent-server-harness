@@ -220,7 +220,10 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 
 	facts := &trialFacts{prompt: strings.Join(sc.prompts(), "\n---\n")}
 
-	for _, prompt := range sc.prompts() {
+	for turnIndex, prompt := range sc.prompts() {
+		if preparer, ok := world.(TurnPreparer); ok {
+			preparer.BeforeTurn(turnIndex + 1)
+		}
 		turnStarted := time.Now()
 		if err := session.Send(prompt); err != nil {
 			return fail("sending prompt: %v", err)
