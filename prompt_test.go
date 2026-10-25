@@ -46,6 +46,40 @@ func TestPromptTellsTheAgentDeletionIsApprovable(t *testing.T) {
 	}
 }
 
+// "Recreate it as X" was once carried out as delete + create, killing a live
+// endpoint URL. Every session that can delete — directly or by approval — is
+// told to change things in place; a session that cannot delete is not given
+// a rule about deleting.
+func TestPromptPrefersInPlaceChangesWheneverDeletionIsPossible(t *testing.T) {
+	for name, b := range map[string]Brief{
+		"askable": {Grant: Assistant, Askable: Custodian},
+		"direct":  {Grant: Custodian},
+	} {
+		p := BuildPrompt(b)
+		for _, want := range []string{"Deleting is never a step in renaming", "change it in place", "ask before deleting anything"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%s prompt lacks %q", name, want)
+			}
+		}
+	}
+	if strings.Contains(BuildPrompt(Brief{Grant: Assistant}), "Deleting is never a step") {
+		t.Error("a session that cannot delete should not carry the in-place rule")
+	}
+}
+
+// Every session, read-only or not, is told that what it read in earlier turns
+// is stale and never to act on a different resource than the one named.
+func TestPromptTreatsEarlierTurnsAsStale(t *testing.T) {
+	for _, g := range []Grant{Advisor, Assistant, Custodian} {
+		p := BuildPrompt(Brief{Grant: g})
+		for _, want := range []string{"in an earlier turn is stale", "read it again with a tool in this turn", "Never act on a different resource"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%s prompt lacks %q", g.Label(), want)
+			}
+		}
+	}
+}
+
 func TestPromptUsesOnlyHostFunctionGuide(t *testing.T) {
 	guide := "Custom Lua runtime guide"
 	require.NotContains(t, BuildPrompt(Brief{Grant: Assistant}), "JSON.parse")

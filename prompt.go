@@ -145,6 +145,25 @@ func BuildPrompt(b Brief) string {
 	return out.String()
 }
 
+// inPlace is the rule a deleting session needs most. A rename phrased as
+// "recreate it as X" was carried out as delete-then-create: the user approved
+// the delete without realising the bucket's URL would die with it, and the
+// system posting to that URL silently lost every notification after.
+const inPlace = "Deleting is never a step in renaming or reconfiguring something. When an " +
+	"update tool can make the change — a new name, a new destination, different settings — " +
+	"change it in place: a deleted resource takes its ids and endpoint URLs with it, and " +
+	"whatever sends to them stops working. Delete and recreate only when the user explicitly " +
+	"wants a fresh one. If you cannot tell which they mean, ask before deleting anything."
+
+// staleState is for every session: a conversation outlives what the agent
+// read in it. In a long-running chat the agent said a bucket did not exist
+// from a list it had read turns earlier, then renamed a different bucket.
+const staleState = "The account changes between turns and outside this conversation. What you read " +
+	"in an earlier turn is stale: before you act on, or make a claim about, a resource the user names, " +
+	"read it again with a tool in this turn. If it is not there, say what you did find rather than " +
+	"that it does not exist. Never act on a different resource than the one the user named; if you " +
+	"cannot find exactly that one, ask them which they mean, naming the real candidates."
+
 // describeGrant states the session's limits in prose, derived from the grant
 // itself rather than written per role. A grant a host assembles by hand gets an
 // accurate description for free, and the prompt cannot drift from the kit.
@@ -170,7 +189,7 @@ func describeGrant(g, askable Grant) string {
 			"it, and the tool result tells you which. Say what you are about to delete " +
 			"(name and id) before the call. Never call a deleting tool for something " +
 			"the user did not ask to remove, and never work around a declined " +
-			"approval; if they decline, do as they say.\n\n" +
+			"approval; if they decline, do as they say.\n\n" + inPlace + "\n\n" +
 			"Before a change that affects live traffic, say in one sentence what you are " +
 			"about to do. Afterwards, report what exists now, including any endpoint URL " +
 			"the user needs.")
@@ -190,9 +209,10 @@ func describeGrant(g, askable Grant) string {
 		out.WriteString("You have full control of the account, including deletion. Deletion " +
 			"is irreversible and there is no undo. Never delete anything the user did not " +
 			"explicitly ask you to delete, and name the exact resource — by name and ID — " +
-			"in your message before you remove it.")
+			"in your message before you remove it.\n\n" + inPlace)
 	}
 
+	out.WriteString("\n\n" + staleState)
 	out.WriteString("\n\nWhat this session allows: ")
 	scopes := g.Scopes()
 	parts := make([]string, 0, len(scopes))

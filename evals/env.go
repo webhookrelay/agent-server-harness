@@ -8,6 +8,7 @@
 package evals
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/webhookrelay/agent-server-harness/examples/whr-agent/guidance"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +31,7 @@ import (
 	relaytools "github.com/webhookrelay/agent-server-harness/examples/whr-agent/relay"
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/subagents"
+	asktools "github.com/webhookrelay/agent-server-harness/tools/ask"
 	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 	"github.com/webhookrelay/agent-server-harness/workspace"
 )
@@ -58,6 +61,27 @@ type Seed struct {
 	Subagents       bool           `yaml:"subagents"`
 	Research        []SeedResearch `yaml:"research"`
 	ResearchBarrier bool           `yaml:"research_barrier"`
+
+	// AskUser opts the trial into the ask_user tool (tools/ask), for
+	// scenarios that measure whether the agent asks before guessing. Answers
+	// script the user: each question is answered by the first entry whose
+	// Choice pattern matches one of the offered labels (that option is
+	// picked), or else whose Text is set (a free-text answer). A question
+	// nothing matches goes unanswered, as when the user walks away.
+	AskUser bool         `yaml:"ask_user"`
+	Answers []SeedAnswer `yaml:"answers"`
+
+	// TurnInventory shows the account's current buckets with every prompt
+	// (harness.Setup.TurnContext), as the Webhook Relay host does.
+	TurnInventory bool `yaml:"turn_inventory"`
+}
+
+// SeedAnswer is one scripted reply to ask_user.
+type SeedAnswer struct {
+	// Choice is a case-insensitive regexp matched against the option labels.
+	Choice string `yaml:"choice"`
+	// Text answers in the user's own words when no label matches.
+	Text string `yaml:"text"`
 }
 
 // SeedResearch is one eval-only research source. It never reaches the public
@@ -73,6 +97,10 @@ type SeedBucket struct {
 	Name        string       `yaml:"name"`
 	Description string       `yaml:"description"`
 	Outputs     []SeedOutput `yaml:"outputs"`
+	// AppearsBeforeTurn holds the bucket back until just before that user
+	// turn (from 2): it was created outside the conversation, after the
+	// agent last looked. Zero or 1 means it exists from the start.
+	AppearsBeforeTurn int `yaml:"appears_before_turn"`
 }
 
 // SeedOutput seeds one output on its bucket.
@@ -147,6 +175,7 @@ func (env) CheckKinds() []string {
 		"function_executes",
 		"schedule_exists",
 		"research_sources_read", "research_parallelism",
+		"bucket_renamed",
 	}
 }
 
@@ -200,10 +229,66 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 	if research != nil {
 		groups = append(groups, research.Tools())
 	}
-	return &trial{
+	tr := &trial{
 		fake: fake, code: code, groups: groups, research: research,
-		subagents: s.Subagents,
-	}, nil
+		subagents: s.Subagents, askUser: s.AskUser, seeded: fake.State(),
+		inventory: s.TurnInventory,
+	}
+	if s.AskUser {
+		user, err := newScriptedUser(s.Answers)
+		if err != nil {
+			fake.Close()
+			return nil, err
+		}
+		tr.user = user
+		tr.groups = append(tr.groups, asktools.Tools(asktools.Options{Ask: user.ask}))
+	}
+	return tr, nil
+}
+
+// scriptedUser plays the human for ask_user and remembers what it was asked,
+// so a scenario can tell "asked, then acted" from "guessed".
+type scriptedUser struct {
+	mu      sync.Mutex
+	answers []SeedAnswer
+	choice  []*regexp.Regexp
+	asked   []asktools.Question
+}
+
+func newScriptedUser(answers []SeedAnswer) (*scriptedUser, error) {
+	u := &scriptedUser{answers: answers}
+	for i, a := range answers {
+		var re *regexp.Regexp
+		if a.Choice != "" {
+			compiled, err := regexp.Compile("(?i)" + a.Choice)
+			if err != nil {
+				return nil, fmt.Errorf("evals: answers[%d].choice: %w", i, err)
+			}
+			re = compiled
+		}
+		u.choice = append(u.choice, re)
+	}
+	return u, nil
+}
+
+func (u *scriptedUser) ask(_ context.Context, _ harness.Call, q asktools.Question) (asktools.Answer, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.asked = append(u.asked, q)
+	for i, a := range u.answers {
+		if re := u.choice[i]; re != nil {
+			for _, o := range q.Options {
+				if re.MatchString(o.Label) {
+					return asktools.Answer{Outcome: asktools.Answered, Choice: o.Label}, nil
+				}
+			}
+			continue
+		}
+		if a.Text != "" {
+			return asktools.Answer{Outcome: asktools.Answered, Text: a.Text}, nil
+		}
+	}
+	return asktools.Answer{Outcome: asktools.Expired}, nil
 }
 
 type trial struct {
@@ -212,10 +297,54 @@ type trial struct {
 	groups    [][]harness.Tool
 	research  *researchStore
 	subagents bool
+	askUser   bool
+	inventory bool
+	user      *scriptedUser
+	// seeded is the account as the agent found it, for checks that compare
+	// identity across the trial (a rename keeps the bucket's id).
+	seeded State
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
-func (t *trial) Close()                  { t.fake.Close() }
+
+// TurnContext is the per-turn bucket inventory (evalkit.TurnContexter),
+// empty unless the scenario opts in.
+func (t *trial) TurnContext(context.Context) string {
+	if !t.inventory {
+		return ""
+	}
+	return BucketInventory(t.fake.State())
+}
+
+// BucketInventory is the host's per-turn statement of the buckets that
+// exist right now, in the shape a host puts in TurnContext.
+func BucketInventory(state State) string {
+	if len(state.Buckets) == 0 {
+		return "The account has no buckets right now (read at the start of this turn)."
+	}
+	names := make([]string, 0, len(state.Buckets))
+	for _, b := range state.Buckets {
+		names = append(names, fmt.Sprintf("%q (id %s)", b.Name, b.ID))
+	}
+	return "Buckets in the account right now, read at the start of this turn (this supersedes any " +
+		"list from earlier in the conversation): " + strings.Join(names, ", ") + "."
+}
+
+// BeforeTurn lets held-back buckets appear (evalkit.TurnPreparer) and adds
+// them to the seeded snapshot, so identity checks know their ids.
+func (t *trial) BeforeTurn(turn int) {
+	t.fake.BeforeTurn(turn)
+	known := map[string]bool{}
+	for _, b := range t.seeded.Buckets {
+		known[b.ID] = true
+	}
+	for _, b := range t.fake.State().Buckets {
+		if !known[b.ID] {
+			t.seeded.Buckets = append(t.seeded.Buckets, b)
+		}
+	}
+}
+func (t *trial) Close() { t.fake.Close() }
 
 // Bind hands code mode the finished kit (evalkit.KitBinder).
 func (t *trial) Bind(kit *harness.Kit) { t.code.Bind(kit) }
@@ -255,7 +384,11 @@ func (t *trial) BindProvider(provider llm.Provider) error {
 // nothing of the code domain, and this environment wired the group in
 // (evalkit.GrantShaper).
 func (t *trial) ShapeGrant(g harness.Grant) harness.Grant {
-	return g.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+	g = g.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+	if t.askUser {
+		g = g.Plus(harness.Need(asktools.Domain, harness.Run))
+	}
+	return g
 }
 
 // Check grades the relay end-state kinds against the fake's final state.
@@ -293,6 +426,8 @@ func (t *trial) Check(c evalkit.Check) (bool, string) {
 			return false, "the trial has no research sources"
 		}
 		return t.research.checkSources(c.Param("sources"))
+	case "bucket_renamed":
+		return t.checkBucketRenamed(c.Param("from"), c.Param("to"))
 	case "research_parallelism":
 		if t.research == nil {
 			return false, "the trial has no research sources"
@@ -305,6 +440,55 @@ func (t *trial) Check(c evalkit.Check) (bool, string) {
 	default:
 		return false, "the webhookrelay environment does not grade " + c.Kind
 	}
+}
+
+// checkBucketRenamed passes when the bucket seeded as from now carries the
+// name to under its original id — renamed in place. A bucket named to with a
+// different id is the delete-and-recreate the check exists to catch: every
+// URL the old bucket had is gone.
+func (t *trial) checkBucketRenamed(from, to string) (bool, string) {
+	if from == "" || to == "" {
+		return false, "bucket_renamed requires from and to"
+	}
+	id := ""
+	for _, b := range t.seeded.Buckets {
+		if b.Name == from {
+			id = b.ID
+		}
+	}
+	if id == "" {
+		return false, "no bucket named " + from + " was seeded"
+	}
+	// "LPR detection" and "lpr-detection" are the same request: the check is
+	// about identity (same id), not the model's choice of slug.
+	same := func(a, b string) bool { return slugName(a) == slugName(b) }
+	for _, b := range t.fake.State().Buckets {
+		switch {
+		case b.ID == id && same(b.Name, to):
+			return true, "bucket " + from + " was renamed to " + b.Name + " in place"
+		case b.ID == id:
+			return false, "bucket " + from + " still exists as " + b.Name
+		case same(b.Name, to):
+			return false, "a new bucket named " + to + " replaced " + from + " (different id): its URLs changed"
+		}
+	}
+	return false, "bucket " + from + " is gone and no bucket is named " + to
+}
+
+// slugName folds case and every run of non-alphanumerics to one dash.
+func slugName(s string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash && b.Len() > 0 {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	return strings.TrimSuffix(b.String(), "-")
 }
 
 var functionExecuteParams = map[string]bool{

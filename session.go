@@ -151,6 +151,17 @@ type Setup struct {
 	// the session goroutine: keep it quick. A panic is treated as an empty
 	// return.
 	FinishCheck func(ctx context.Context, turn []llm.Message) string
+	// TurnContext, when set, is consulted once when a turn starts. A
+	// non-empty return is shown to the model with that turn's prompt — as a
+	// host notice ahead of the user's words — on every request of the turn,
+	// and is never written to history. It is for facts that go stale between
+	// turns, such as the account's current inventory: a model that listed
+	// resources in an earlier turn otherwise answers from that list, even
+	// when told not to. Because it is not stored it does not accumulate turn
+	// after turn, and the cached prefix of earlier turns is untouched. It
+	// runs on the session goroutine before the first request: keep it quick
+	// and bounded. A panic is treated as an empty return.
+	TurnContext func(ctx context.Context) string
 	// Admissions makes prompt acceptance durable before Send/Submit returns.
 	// The store is session-bound by the host, so no tenant/account id comes
 	// from a caller or model. Nil preserves the in-memory queue.
@@ -241,6 +252,9 @@ type Session struct {
 	grant   Grant
 	history []llm.Message
 	repeats repeatTracker
+	// turnContext is the host's TurnContext for the current turn ("" when
+	// none); shown with the prompt, never stored.
+	turnContext string
 	// turnStart indexes the current turn's opening user message; compaction
 	// uses it to recognize balanced intra-turn cuts. lastUsage is the previous
 	// inference's usage — the freshest measure of how full the context is.
@@ -582,6 +596,8 @@ func (s *Session) turn(admitted AdmittedPrompt) {
 		})
 	}
 	s.repeats = repeatTracker{}
+	s.turnContext = s.turnContextText(ctx)
+	defer func() { s.turnContext = "" }()
 
 	totals := UsageTotals{}
 	cause, wrapped := StopCauseStoreFail, false
@@ -639,6 +655,39 @@ const HostNoticePrefix = "[Host notice, not written by the user] "
 // than something the user wrote.
 func IsHostNotice(m llm.Message) bool {
 	return m.Role == llm.RoleUser && len(m.ToolResults) == 0 && strings.HasPrefix(m.Text, HostNoticePrefix)
+}
+
+// turnContextText runs the host's TurnContext, containing a panic.
+func (s *Session) turnContextText(ctx context.Context) (text string) {
+	if s.setup.TurnContext == nil {
+		return ""
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("turn context panicked", "panic", r)
+			text = ""
+		}
+	}()
+	return strings.TrimSpace(s.setup.TurnContext(ctx))
+}
+
+// withTurnContext returns the messages a request sends: history, with the
+// turn's context ahead of the current prompt in a copy of that message. The
+// stored history is never changed.
+func (s *Session) withTurnContext(history []llm.Message) []llm.Message {
+	if s.turnContext == "" {
+		return history
+	}
+	i := lastUserMessage(history)
+	if i >= len(history) || history[i].Role != llm.RoleUser || history[i].Text == "" || IsHostNotice(history[i]) {
+		return history
+	}
+	out := make([]llm.Message, len(history))
+	copy(out, history)
+	m := out[i]
+	m.Text = HostNoticePrefix + s.turnContext + "\n\n[The user's message follows.]\n" + m.Text
+	out[i] = m
+	return out
 }
 
 // finishCheck runs the host's FinishCheck, containing a panic.
@@ -700,7 +749,7 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 
 		resp, err := s.inferWith(ctx, llm.Request{
 			System:    s.setup.Prompt,
-			Messages:  s.history,
+			Messages:  s.withTurnContext(s.history),
 			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
 		}, "agent", func(delta string) {

@@ -43,6 +43,16 @@ const (
 	// approved call then runs and reports EventToolResult as usual; a denied
 	// one reports EventRefused.
 	EventApprovalResolved EventType = "approval_resolved"
+	// EventQuestionAsked reports that a tool call is paused on a question for
+	// the human — the tools/ask tool, or any host tool that elicits an answer
+	// mid-turn. CallID names the call (the same CallID as its EventToolCall),
+	// Deadline when the host stops waiting, and Detail the question itself in
+	// the host's shape. Like the approval events, the harness never emits it:
+	// the host publishes it from inside the tool, alongside session events.
+	EventQuestionAsked EventType = "question_asked"
+	// EventQuestionAnswered follows with the outcome: Detail carries the
+	// answer (or that nobody answered), Text the line the model was given.
+	EventQuestionAnswered EventType = "question_answered"
 	// EventUsage reports cumulative token spend for the turn.
 	EventUsage EventType = "usage"
 	// EventCompaction reports that older history was folded into a summary
@@ -97,8 +107,16 @@ type Event struct {
 	// Approved and Remember carry the decision on EventApprovalResolved.
 	Approved bool `json:"approved,omitempty"`
 	Remember bool `json:"remember,omitempty"`
-	// Deadline is when the host stops waiting, on EventApprovalRequested.
+	// Deadline is when the host stops waiting, on EventApprovalRequested and
+	// EventQuestionAsked.
 	Deadline time.Time `json:"deadline,omitempty"`
+	// Detail is a host-defined JSON payload on the events a host publishes
+	// itself: what a paused call would affect on EventApprovalRequested, the
+	// question and its answer on the question events. The harness never reads
+	// or sets it; it exists so a host's own payload survives every hop that
+	// carries an Event (an SSE frame, a fan-out between replicas) without the
+	// host inventing a second envelope.
+	Detail json.RawMessage `json:"detail,omitempty"`
 
 	// Iteration is the loop pass that produced this event, from 1.
 	Iteration int `json:"iteration,omitempty"`

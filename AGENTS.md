@@ -133,8 +133,8 @@ host backend
 | `Scope` | A `Domain` plus an `Access` mask — `routing:change`. Each tool declares exactly one. |
 | `Grant` | What a session may do: one access mask per domain. A value, so widening returns a copy. |
 | `Kit` | The assembled set of tools a session runs against. `Kit.Run` is the sole execution path: resolve, guard chain, grant check, panic containment. |
-| `Guard` | Host-installed middleware around every run — `AskFirst`, `Restrict`, `LimitDuration`, `LimitOutput`, `Record`. The grant check is **not** a guard: it lives inside `Kit.Run` so no host can forget it. |
-| `Session` | One conversation, bounded by a `Budget`, emitting `Event`s. |
+| `Guard` | Host-installed middleware around every run — `AskFirst`, `Restrict`, `LimitDuration`, `LimitOutput`, `Record`; `Except` exempts named tools from one guard (a human's wait is not machine time). The grant check is **not** a guard: it lives inside `Kit.Run` so no host can forget it. |
+| `Session` | One conversation, bounded by a `Budget`, emitting `Event`s. `Setup.TurnContext` adds per-turn host facts (current inventory) to the prompt without storing them. |
 | `Child` | A sub-agent session running inside a tool call, registered with its parent so a host can watch it on the same event stream and stop it alone. Stopping is a signal the tool unwinds gracefully, not a kill. |
 | `Budget` | Per-session limits — iterations, wall clock, tokens, and `MaxRepeats`, the doom-loop bound. Exhaustion is a named `StopCause`, never a silent success. |
 
@@ -169,7 +169,8 @@ refactor.
 Root domains (`scope.go`): `routing`, `functions`, `schedules`, `logs`,
 `account`, `docs`, `web`, `notes`, `playbooks`, `memory`, `knowledge`, `agents`.
 `Domain` is an open string, so a tool package can declare its own without a
-root change — `tools/fs` brings `files`, `tools/codemode` brings `code`.
+root change — `tools/fs` brings `files`, `tools/codemode` brings `code`,
+`tools/wait` brings `clock`, `tools/ask` brings `ask`.
 Access: `see`, `change`, `run`, `drop`.
 
 Presets: `locked` ⊂ `advisor` ⊂ `assistant` ⊂ `custodian`. `assistant` is the
@@ -298,6 +299,7 @@ the generic conformance suites — run `KitSuite` against any new assembly, and
 | `playbooks/` | loading `SKILL.md` guides for the **running agent** |
 | `tools/knowledge`, `tools/web`, `tools/fs` | product-agnostic capability groups — knowledge follows cached host-authorized catalogs; `tools/fs` is a virtual filesystem over an `afero.Fs` the host constructs (in-memory, jailed dir, or read-only) |
 | `tools/codemode` | one JS program, many tool calls: goja over `Kit.Run`, catalog hidden by grant, `code_docs` for progressive disclosure — see the §2 exception |
+| `tools/ask` | `ask_user` (`ask:run`): a structured multiple-choice question to the human mid-turn; the host does the asking (`Options.Ask`) and publishes `EventQuestionAsked`/`EventQuestionAnswered`; install `LimitDuration` with `harness.Except(..., ask.Name)` |
 | `tools/wait` | a bounded pause (`wait` tool, `clock:run`): the polling primitive for things that change on their own timetable; opt-in like code mode, cancelled with the turn |
 | `examples/` | complete agents built on the harness; product knowledge lives here, never in the core |
 | `examples/whr-agent/` | the Webhook Relay agent: `New` is the assembly a backend copies, `relay/` and `docs/` are its two product tool groups, `cli/` is the terminal front end, `sqlite.go` gives it resumable conversations |

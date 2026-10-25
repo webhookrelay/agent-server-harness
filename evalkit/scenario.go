@@ -11,6 +11,7 @@
 package evalkit
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,6 +60,22 @@ type Trial interface {
 // need it, because the kit does not exist while groups are being collected.
 type KitBinder interface {
 	Bind(kit *harness.Kit)
+}
+
+// TurnPreparer is an optional Trial capability called before each user turn
+// is sent (turn counts from 1). It lets an environment change the world
+// between turns the way people and other systems do — a bucket created in
+// the dashboard while the conversation sat idle — so a scenario can test
+// whether the agent re-reads state instead of answering from memory.
+type TurnPreparer interface {
+	BeforeTurn(turn int)
+}
+
+// TurnContexter is an optional Trial capability wired to
+// harness.Setup.TurnContext: per-turn facts shown with the prompt, never
+// stored — what a host does with its account's current inventory.
+type TurnContexter interface {
+	TurnContext(ctx context.Context) string
 }
 
 // GrantShaper is an optional Trial capability: adjust the scenario's resolved
