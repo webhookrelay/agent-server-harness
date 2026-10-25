@@ -206,6 +206,12 @@ func runTrial(ctx context.Context, cfg Config, sc *Scenario, trial int) TrialRes
 		// Stable per trial, so a trial's own requests share cache affinity
 		// on providers that route by prompt_cache_key.
 		SessionID: fmt.Sprintf("eval-%s-t%d", sc.Name, trial),
+		TurnContext: func() func(context.Context) string {
+			if tc, ok := world.(TurnContexter); ok {
+				return tc.TurnContext
+			}
+			return nil
+		}(),
 		OnInference: func(trace harness.InferenceTrace) {
 			tr.Inferences = append(tr.Inferences, inferenceResult(trace))
 			if metrics, ok := cfg.Metrics.(observe.InferenceMetrics); ok {

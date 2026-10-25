@@ -134,7 +134,7 @@ host backend
 | `Grant` | What a session may do: one access mask per domain. A value, so widening returns a copy. |
 | `Kit` | The assembled set of tools a session runs against. `Kit.Run` is the sole execution path: resolve, guard chain, grant check, panic containment. |
 | `Guard` | Host-installed middleware around every run — `AskFirst`, `Restrict`, `LimitDuration`, `LimitOutput`, `Record`; `Except` exempts named tools from one guard (a human's wait is not machine time). The grant check is **not** a guard: it lives inside `Kit.Run` so no host can forget it. |
-| `Session` | One conversation, bounded by a `Budget`, emitting `Event`s. |
+| `Session` | One conversation, bounded by a `Budget`, emitting `Event`s. `Setup.TurnContext` adds per-turn host facts (current inventory) to the prompt without storing them. |
 | `Child` | A sub-agent session running inside a tool call, registered with its parent so a host can watch it on the same event stream and stop it alone. Stopping is a signal the tool unwinds gracefully, not a kill. |
 | `Budget` | Per-session limits — iterations, wall clock, tokens, and `MaxRepeats`, the doom-loop bound. Exhaustion is a named `StopCause`, never a silent success. |
 

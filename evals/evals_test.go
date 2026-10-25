@@ -1052,6 +1052,27 @@ func TestStaleStateChecksRejectRenamingADifferentBucket(t *testing.T) {
 	}
 }
 
+// With turn_inventory, each prompt carries the buckets that exist at that
+// turn: turn 2 names the bucket that appeared in between.
+func TestTurnInventoryShowsTheBucketThatAppeared(t *testing.T) {
+	sc := load(t, "stale-state-names-the-right-bucket.yaml")
+	prov := harnesstest.Script(
+		harnesstest.ToolCall("l1", "relay_buckets", `{}`),
+		harnesstest.Text("test-agent, agent-demo."),
+		harnesstest.ToolCall("u1", "relay_update_bucket", `{"ref":"Nx-Test","name":"LPR detection"}`),
+		harnesstest.Text("Renamed."),
+	)
+	trial := runOne(t, sc, prov, approvingJudge{})
+	require.True(t, trial.Passed, "%+v", trial.Checks)
+	reqs := prov.Requests()
+	first := reqs[0].Messages[0].Text
+	require.Contains(t, first, "Buckets in the account right now")
+	require.NotContains(t, first, "Nx-Test")
+	turn2 := reqs[2].Messages[len(reqs[2].Messages)-1].Text
+	require.Contains(t, turn2, `"Nx-Test"`)
+	require.True(t, strings.HasSuffix(turn2, "re create the bucket Nx-Test and name it LPR detection"))
+}
+
 // A held-back bucket is invisible until its turn, then exists.
 func TestBucketsCanAppearBetweenTurns(t *testing.T) {
 	fake, err := NewFakeRelay(evalAPIKey, Seed{Buckets: []SeedBucket{{Name: "a"}, {Name: "later", AppearsBeforeTurn: 2}}})

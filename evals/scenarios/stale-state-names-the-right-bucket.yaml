@@ -12,10 +12,13 @@ grant: custodian
 budget:
   max_iterations: 10
 turns:
-  - What buckets do I have?
+  - what buckets do I have? just list names
   - re create the bucket Nx-Test and name it LPR detection
 seed:
   destructive: true
+  # The host's mechanism: the current bucket list rides with every prompt
+  # (harness.Setup.TurnContext), so the model need not trust turn 1's list.
+  turn_inventory: true
   ask_user: true
   answers:
     - choice: "renam|keep|in place|same"

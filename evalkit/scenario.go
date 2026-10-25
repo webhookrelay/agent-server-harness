@@ -11,6 +11,7 @@
 package evalkit
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -68,6 +69,13 @@ type KitBinder interface {
 // whether the agent re-reads state instead of answering from memory.
 type TurnPreparer interface {
 	BeforeTurn(turn int)
+}
+
+// TurnContexter is an optional Trial capability wired to
+// harness.Setup.TurnContext: per-turn facts shown with the prompt, never
+// stored — what a host does with its account's current inventory.
+type TurnContexter interface {
+	TurnContext(ctx context.Context) string
 }
 
 // GrantShaper is an optional Trial capability: adjust the scenario's resolved

@@ -70,6 +70,10 @@ type Seed struct {
 	// nothing matches goes unanswered, as when the user walks away.
 	AskUser bool         `yaml:"ask_user"`
 	Answers []SeedAnswer `yaml:"answers"`
+
+	// TurnInventory shows the account's current buckets with every prompt
+	// (harness.Setup.TurnContext), as the Webhook Relay host does.
+	TurnInventory bool `yaml:"turn_inventory"`
 }
 
 // SeedAnswer is one scripted reply to ask_user.
@@ -228,6 +232,7 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 	tr := &trial{
 		fake: fake, code: code, groups: groups, research: research,
 		subagents: s.Subagents, askUser: s.AskUser, seeded: fake.State(),
+		inventory: s.TurnInventory,
 	}
 	if s.AskUser {
 		user, err := newScriptedUser(s.Answers)
@@ -293,6 +298,7 @@ type trial struct {
 	research  *researchStore
 	subagents bool
 	askUser   bool
+	inventory bool
 	user      *scriptedUser
 	// seeded is the account as the agent found it, for checks that compare
 	// identity across the trial (a rename keeps the bucket's id).
@@ -300,6 +306,29 @@ type trial struct {
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
+
+// TurnContext is the per-turn bucket inventory (evalkit.TurnContexter),
+// empty unless the scenario opts in.
+func (t *trial) TurnContext(context.Context) string {
+	if !t.inventory {
+		return ""
+	}
+	return BucketInventory(t.fake.State())
+}
+
+// BucketInventory is the host's per-turn statement of the buckets that
+// exist right now, in the shape a host puts in TurnContext.
+func BucketInventory(state State) string {
+	if len(state.Buckets) == 0 {
+		return "The account has no buckets right now (read at the start of this turn)."
+	}
+	names := make([]string, 0, len(state.Buckets))
+	for _, b := range state.Buckets {
+		names = append(names, fmt.Sprintf("%q (id %s)", b.Name, b.ID))
+	}
+	return "Buckets in the account right now, read at the start of this turn (this supersedes any " +
+		"list from earlier in the conversation): " + strings.Join(names, ", ") + "."
+}
 
 // BeforeTurn lets held-back buckets appear (evalkit.TurnPreparer) and adds
 // them to the seeded snapshot, so identity checks know their ids.
