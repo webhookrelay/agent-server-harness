@@ -336,6 +336,14 @@ Submitting the same id and text is a no-op; reusing the id for different text is
 rejected. After restart, accepted prompts are queued and running prompts resume
 from checkpointed history without appending the user's request again.
 
+`FinishCheck` lets the host look at a turn just before it ends — for example,
+resources the agent created during the turn and never removed. It receives
+the turn's messages (rebuilt from the checkpoint on a resumed turn), so the
+host can derive the check from the transcript rather than in-memory state. A non-empty
+notice is appended once (prefixed with `HostNoticePrefix`; hide those messages
+with `IsHostNotice` when rendering history) and the model keeps its tools to
+act on it.
+
 `OnCheckpoint` saves the opening user message, every assistant turn, and every
 completed tool result before the loop moves on. If the process exits halfway
 through a sequential tool batch, the first missing result is marked **outcome
@@ -478,7 +486,10 @@ read `/llms.txt`, then read one of its markdown paths. `tools/knowledge` is the
 reusable form for an embedding host: it accepts host-declared catalog roots,
 caches indexes and pages across requests (with conditional refresh), and only
 fetches exact same-origin links present in the current catalog. It is not an
-unrestricted HTTP GET primitive.
+unrestricted HTTP GET primitive. Pages are read as markdown or plain text
+only: for a listed page URL such as `/docs/guide/`, it first tries the `.md`
+sibling (`/docs/guide.md`) on the same origin, falls back to the listed URL,
+and refuses HTML rather than handing a rendered page to the model.
 
 `build()` in [`cmd/relayagent/main.go`](cmd/relayagent/main.go) is the runnable
 single-tenant reference for kit assembly, cached knowledge, output spilling and

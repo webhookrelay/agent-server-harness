@@ -137,6 +137,20 @@ type Setup struct {
 	// after losing the durable record could repeat a live mutation after a
 	// process restart.
 	OnCheckpoint func(ctx context.Context, history []llm.Message) error
+	// FinishCheck, when set, is consulted once per turn at the moment the
+	// model ends the turn on its own (a reply with no tool calls) while steps
+	// remain. A non-empty return is appended as a host notice (see
+	// HostNoticePrefix) and the loop continues, so the model can act on what
+	// the host noticed — clean up resources it created for its own testing,
+	// say, or verify a claim — before the turn really ends. If the model then
+	// answers with nothing at all, the notice and the empty reply are dropped
+	// and the earlier reply stands. turn is a copy of the current turn's
+	// messages from its opening user prompt, rebuilt from checkpointed
+	// history on a resumed turn, so a host can derive what the turn did from
+	// it instead of keeping in-memory state a restart would lose. It runs on
+	// the session goroutine: keep it quick. A panic is treated as an empty
+	// return.
+	FinishCheck func(ctx context.Context, turn []llm.Message) string
 	// Admissions makes prompt acceptance durable before Send/Submit returns.
 	// The store is session-bound by the host, so no tenant/account id comes
 	// from a caller or model. Nil preserves the in-memory queue.
@@ -607,17 +621,43 @@ func (s *Session) turn(admitted AdmittedPrompt) {
 
 func lastUserMessage(history []llm.Message) int {
 	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Role == llm.RoleUser && history[i].Text != "" {
+		if history[i].Role == llm.RoleUser && history[i].Text != "" && !IsHostNotice(history[i]) {
 			return i
 		}
 	}
 	return 0
 }
 
+// HostNoticePrefix starts every message the harness appends on the host's
+// behalf in the user role (a FinishCheck notice, the final-step notice). The
+// model reads it as the host speaking, not the user; a host rendering stored
+// history should hide such messages from the user's transcript, and resume
+// never mistakes one for the user's prompt (see IsHostNotice).
+const HostNoticePrefix = "[Host notice, not written by the user] "
+
+// IsHostNotice reports whether m is a harness-appended host notice rather
+// than something the user wrote.
+func IsHostNotice(m llm.Message) bool {
+	return m.Role == llm.RoleUser && len(m.ToolResults) == 0 && strings.HasPrefix(m.Text, HostNoticePrefix)
+}
+
+// finishCheck runs the host's FinishCheck, containing a panic.
+func (s *Session) finishCheck(ctx context.Context) (notice string) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("finish check panicked", "panic", r)
+			notice = ""
+		}
+	}()
+	start := min(max(s.turnStart, 0), len(s.history))
+	turn := s.persistenceHistory(s.history[start:])
+	return strings.TrimSpace(s.setup.FinishCheck(ctx, turn))
+}
+
 // stepLimitNotice is what the model reads on its final budgeted step. Tools
 // are withheld on that step, so the turn ends with the model's own honest
 // summary instead of a mid-plan cliff.
-const stepLimitNotice = "You have reached the final step for this turn; tools are no " +
+const stepLimitNotice = HostNoticePrefix + "You have reached the final step for this turn; tools are no " +
 	"longer available. Summarize what you accomplished, what remains unfinished, and " +
 	"what the user should do next. Be honest about incomplete work."
 
@@ -627,6 +667,9 @@ const stepLimitNotice = "You have reached the final step for this turn; tools ar
 func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, bool) {
 	tools := toolDefs(s.setup.Kit.Available(s.grant.Plus(s.setup.Askable.Scopes()...)))
 	recoveredOverflow := false
+	// finishChecked limits FinishCheck to once per turn; noticeAt indexes the
+	// notice it appended, or -1.
+	finishChecked, noticeAt := false, -1
 
 	for iteration := 1; ; iteration++ {
 		s.currentIteration = iteration
@@ -726,6 +769,31 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		}
 
 		if len(resp.Message.ToolCalls) == 0 {
+			if noticeAt >= 0 && noticeAt == len(s.history)-2 && strings.TrimSpace(resp.Message.Text) == "" {
+				// Nothing to add after the notice: the earlier reply stands, and
+				// an empty assistant message would only trouble a replay.
+				s.history = s.history[:noticeAt]
+				if err := s.checkpoint(s.history); err != nil {
+					s.persistenceError(err)
+					return StopCauseStoreFail, false
+				}
+				return StopCauseComplete, false
+			}
+			// The notice needs a step with tools after it; the last budgeted
+			// step has none, so a check there could only be talked about.
+			if !finishChecked && s.setup.FinishCheck != nil && iteration+1 < s.budget.MaxIterations {
+				finishChecked = true
+				if notice := s.finishCheck(ctx); notice != "" {
+					s.log.Info("host finish check continued the turn")
+					noticeAt = len(s.history)
+					s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: HostNoticePrefix + notice})
+					if err := s.checkpoint(s.history); err != nil {
+						s.persistenceError(err)
+						return StopCauseStoreFail, false
+					}
+					continue
+				}
+			}
 			return StopCauseComplete, false
 		}
 

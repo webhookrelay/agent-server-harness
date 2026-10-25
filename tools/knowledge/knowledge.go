@@ -10,8 +10,10 @@ package knowledge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -75,6 +77,9 @@ type Catalog struct {
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
+	// misses remembers markdown siblings that did not exist, so a site
+	// without them costs one probe per page per TTL, not one per read.
+	misses map[string]time.Time
 }
 
 // New validates source authority without making a network request.
@@ -136,7 +141,7 @@ func New(opts Options) (*Catalog, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxBytes
 	}
-	return &Catalog{sources: sources, client: client, ttl: ttl, maxBytes: maxBytes, cache: make(map[string]cacheEntry)}, nil
+	return &Catalog{sources: sources, client: client, ttl: ttl, maxBytes: maxBytes, cache: make(map[string]cacheEntry), misses: make(map[string]time.Time)}, nil
 }
 
 // Tools returns a catalog index reader and an authorized child-page reader.
@@ -235,11 +240,121 @@ func (c *Catalog) read(ctx context.Context, args json.RawMessage) (harness.Outpu
 	if err != nil {
 		return harness.Problem("%v", err), nil
 	}
-	body, err := c.fetch(ctx, target)
+	body, from, err := c.fetchPage(ctx, target)
 	if err != nil {
-		return harness.Problem("Could not read %s: %v", target, err), nil
+		return harness.Problem("Could not read %s: %v. Tell the user this page could not be read; "+
+			"do not answer from memory as if it had been.", target, err), nil
 	}
-	return harness.Say(untrusted(target, body)).As("read knowledge page"), nil
+	label := target
+	if from != target {
+		label = target + " (markdown version: " + from + ")"
+	}
+	return harness.Say(untrusted(label, body)).As("read knowledge page"), nil
+}
+
+// fetchPage reads an authorized page as text. Many documentation sites list
+// human HTML URLs ("/docs/guide/") in llms.txt, ignore the Accept header and
+// answer with hundreds of kilobytes of HTML, while publishing the same page
+// as markdown at the ".md" sibling ("/docs/guide.md"). The sibling is tried
+// first for such URLs and the listed URL is the fallback; HTML is never
+// returned to the model. The sibling is derived from the already-authorized
+// URL by rewriting its path only, so it stays on the same origin and the
+// redirect guard still applies to it.
+func (c *Catalog) fetchPage(ctx context.Context, target string) (body, from string, err error) {
+	sibling := markdownSibling(target)
+	if sibling != "" && !c.missing(sibling) {
+		body, sibErr := c.fetch(ctx, sibling)
+		if sibErr == nil {
+			return body, sibling, nil
+		}
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		// Remember only a definite absence. A timeout, 5xx or oversized
+		// sibling says nothing about whether it exists, and skipping it for
+		// the TTL would send every later read to the HTML page.
+		if absent(sibErr) {
+			c.mu.Lock()
+			c.misses[sibling] = time.Now()
+			c.mu.Unlock()
+		}
+	}
+	body, err = c.fetch(ctx, target)
+	if err != nil {
+		if errors.Is(err, errNotText) && sibling != "" {
+			return "", "", fmt.Errorf("the page is HTML and has no markdown version at %s", sibling)
+		}
+		return "", "", err
+	}
+	return body, target, nil
+}
+
+func (c *Catalog) missing(u string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.misses[u]
+	return ok && time.Since(at) < c.ttl
+}
+
+// markdownSibling returns the ".md" URL for a page URL that does not already
+// name a text file: "/docs/guide/" and "/docs/guide" both become
+// "/docs/guide.md". It returns "" for the site root and for paths that
+// already end in a file extension.
+func markdownSibling(target string) string {
+	u, err := url.Parse(target)
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if last := trimmed[strings.LastIndex(trimmed, "/")+1:]; strings.Contains(last, ".") {
+		return ""
+	}
+	sib := *u
+	sib.Path = trimmed + ".md"
+	sib.RawPath = ""
+	sib.RawQuery = ""
+	sib.Fragment = ""
+	return sib.String()
+}
+
+// statusError is a non-200 response.
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("HTTP %d", int(e)) }
+
+// absent reports whether a fetch error proves the URL has no text page:
+// 404/410, or a page that is not markdown or plain text.
+func absent(err error) bool {
+	var status statusError
+	if errors.As(err, &status) {
+		return status == http.StatusNotFound || status == http.StatusGone
+	}
+	return errors.Is(err, errNotText)
+}
+
+// errNotText marks a response that is not markdown or plain text.
+var errNotText = errors.New("response is not markdown or plain text")
+
+// textual reports whether a response may be shown to the model: markdown or
+// plain text by Content-Type, or no Content-Type and a body that does not
+// look like an HTML document.
+func textual(contentType string, body []byte) bool {
+	if contentType == "" {
+		head := strings.ToLower(strings.TrimSpace(string(body[:min(len(body), 512)])))
+		return !strings.HasPrefix(head, "<!doctype html") && !strings.HasPrefix(head, "<html")
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch mediaType {
+	case "text/markdown", "text/x-markdown", "text/plain":
+		return true
+	}
+	return false
 }
 
 func (c *Catalog) authorized(ctx context.Context, src source, raw string) (string, error) {
@@ -306,7 +421,11 @@ func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
 		return entry.body, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", statusError(resp.StatusCode)
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if contentType != "" && !textual(contentType, nil) {
+		return "", fmt.Errorf("%w (Content-Type %s)", errNotText, contentType)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBytes+1))
 	if err != nil {
@@ -314,6 +433,9 @@ func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
 	}
 	if int64(len(body)) > c.maxBytes {
 		return "", fmt.Errorf("response exceeds the %d-byte knowledge limit", c.maxBytes)
+	}
+	if !textual(contentType, body) {
+		return "", errNotText
 	}
 	entry = cacheEntry{
 		body: string(body), fetchedAt: now,

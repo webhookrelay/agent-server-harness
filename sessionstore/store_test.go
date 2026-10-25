@@ -458,6 +458,49 @@ func TestRunningPromptResumesFromCheckpointWithoutRepeatingUserText(t *testing.T
 	require.Equal(t, string(harness.AdmissionSettled), rows[0].State)
 }
 
+// A turn resumed after a restart hands FinishCheck the whole turn,
+// including tool calls made before the crash, so a host that derives its
+// end-of-turn check from the transcript loses nothing.
+func TestResumedTurnFinishCheckSeesCallsFromBeforeTheRestart(t *testing.T) {
+	store := newStore(t)
+	admissions := store.Admissions("resumed-check")
+	prompt := harness.Prompt{ID: "job-10", Text: "debug my function"}
+	_, err := admissions.Admit(t.Context(), prompt)
+	require.NoError(t, err)
+	require.NoError(t, admissions.Start(t.Context(), prompt.ID))
+	require.NoError(t, store.SaveCheckpoint(t.Context(), "resumed-check", []llm.Message{
+		{Role: llm.RoleUser, Text: "earlier turn"},
+		{Role: llm.RoleAssistant, Text: "earlier reply"},
+		{Role: llm.RoleUser, Text: prompt.Text},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Name: "create_thing", Input: json.RawMessage(`{"name":"scratch"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{CallID: "c1", Content: `{"id":"t-1"}`}}},
+	}))
+	seed, _, err := store.History(t.Context(), "resumed-check")
+	require.NoError(t, err)
+
+	var seen []llm.Message
+	session, err := harness.NewSession(t.Context(), harness.Setup{
+		SessionID: "resumed-check", Provider: harnesstest.Script(harnesstest.Text("done")),
+		Kit: mustEmptyKit(t), Prompt: "test", History: seed, Admissions: admissions,
+		OnCheckpoint: store.Checkpoint("resumed-check"),
+		FinishCheck: func(_ context.Context, turn []llm.Message) string {
+			seen = turn
+			return ""
+		},
+	}, harness.DefaultBudget())
+	require.NoError(t, err)
+	defer session.Close()
+	for event := range session.Events() {
+		if event.Type == harness.EventDone {
+			break
+		}
+	}
+	require.NotEmpty(t, seen)
+	require.Equal(t, prompt.Text, seen[0].Text, "the turn starts at the resumed prompt, not an earlier turn")
+	require.Equal(t, "create_thing", seen[1].ToolCalls[0].Name)
+	require.Equal(t, `{"id":"t-1"}`, seen[2].ToolResults[0].Content)
+}
+
 func TestTranscriptPreservesWhatActuallyHappened(t *testing.T) {
 	store := newStore(t)
 	ctx := t.Context()
