@@ -111,4 +111,7 @@ func TestIsHostNoticeRequiresThePrefixOnAUserTextMessage(t *testing.T) {
 	require.False(t, IsHostNotice(llm.Message{Role: llm.RoleAssistant, Text: HostNoticePrefix + "x"}))
 	require.False(t, IsHostNotice(llm.Message{Role: llm.RoleUser, Text: "x " + HostNoticePrefix}))
 	require.True(t, strings.HasSuffix(HostNoticePrefix, " "))
+	// The final-step notice is host speech too: hosts hide it from the
+	// user's transcript and resume does not treat it as the prompt.
+	require.True(t, IsHostNotice(llm.Message{Role: llm.RoleUser, Text: stepLimitNotice}))
 }

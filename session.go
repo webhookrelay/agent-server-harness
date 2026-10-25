@@ -625,9 +625,10 @@ func lastUserMessage(history []llm.Message) int {
 }
 
 // HostNoticePrefix starts every message the harness appends on the host's
-// behalf in the user role (a FinishCheck notice). The model reads it as the
-// host speaking, not the user; a host rendering stored history should hide
-// such messages from the user's transcript (see IsHostNotice).
+// behalf in the user role (a FinishCheck notice, the final-step notice). The
+// model reads it as the host speaking, not the user; a host rendering stored
+// history should hide such messages from the user's transcript, and resume
+// never mistakes one for the user's prompt (see IsHostNotice).
 const HostNoticePrefix = "[Host notice, not written by the user] "
 
 // IsHostNotice reports whether m is a harness-appended host notice rather
@@ -650,7 +651,7 @@ func (s *Session) finishCheck(ctx context.Context) (notice string) {
 // stepLimitNotice is what the model reads on its final budgeted step. Tools
 // are withheld on that step, so the turn ends with the model's own honest
 // summary instead of a mid-plan cliff.
-const stepLimitNotice = "You have reached the final step for this turn; tools are no " +
+const stepLimitNotice = HostNoticePrefix + "You have reached the final step for this turn; tools are no " +
 	"longer available. Summarize what you accomplished, what remains unfinished, and " +
 	"what the user should do next. Be honest about incomplete work."
 
