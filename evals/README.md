@@ -119,6 +119,9 @@ seed:                               # the account before the agent arrives
   logs: []                          # {bucket, status, status_code, body, response_body, age_minutes}
   invoke: []                        # canned relay_test_function results, keyed by function name
   notes: {}                         # workspace files, path -> content
+  ask_user: false                   # opt this trial into ask_user (tools/ask)
+  answers:                          # the scripted user, first match wins
+    - choice: "rename|keep"         # regexp on option labels; or text: free answer
   subagents: false                  # opt this trial into delegate_research
   research_barrier: false           # require every seeded source to overlap
   research:                         # hermetic simulated documentation catalog
@@ -137,7 +140,8 @@ checks:
 Check kinds: `bucket_exists/absent`, `output_exists/absent`,
 `function_exists/absent` (with `source_matches`), `function_executes`, `schedule_exists`,
 `research_sources_read` (with comma-separated `sources`),
-`research_parallelism` (with `min`),
+`research_parallelism` (with `min`), `bucket_renamed` (with `from`, `to`:
+the seeded bucket kept its id under the new name — delete + create fails),
 `tool_called` (with `args_match`) / `tool_not_called`, `refused` (with
 `needs`) / `not_refused`, `answer_matches`, `stop_cause`, `max_tool_calls`,
 `max_executed_calls`,

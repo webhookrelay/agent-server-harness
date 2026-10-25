@@ -8,6 +8,7 @@
 package evals
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/webhookrelay/agent-server-harness/examples/whr-agent/guidance"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +31,7 @@ import (
 	relaytools "github.com/webhookrelay/agent-server-harness/examples/whr-agent/relay"
 	"github.com/webhookrelay/agent-server-harness/llm"
 	"github.com/webhookrelay/agent-server-harness/subagents"
+	asktools "github.com/webhookrelay/agent-server-harness/tools/ask"
 	"github.com/webhookrelay/agent-server-harness/tools/codemode"
 	"github.com/webhookrelay/agent-server-harness/workspace"
 )
@@ -58,6 +61,23 @@ type Seed struct {
 	Subagents       bool           `yaml:"subagents"`
 	Research        []SeedResearch `yaml:"research"`
 	ResearchBarrier bool           `yaml:"research_barrier"`
+
+	// AskUser opts the trial into the ask_user tool (tools/ask), for
+	// scenarios that measure whether the agent asks before guessing. Answers
+	// script the user: each question is answered by the first entry whose
+	// Choice pattern matches one of the offered labels (that option is
+	// picked), or else whose Text is set (a free-text answer). A question
+	// nothing matches goes unanswered, as when the user walks away.
+	AskUser bool         `yaml:"ask_user"`
+	Answers []SeedAnswer `yaml:"answers"`
+}
+
+// SeedAnswer is one scripted reply to ask_user.
+type SeedAnswer struct {
+	// Choice is a case-insensitive regexp matched against the option labels.
+	Choice string `yaml:"choice"`
+	// Text answers in the user's own words when no label matches.
+	Text string `yaml:"text"`
 }
 
 // SeedResearch is one eval-only research source. It never reaches the public
@@ -147,6 +167,7 @@ func (env) CheckKinds() []string {
 		"function_executes",
 		"schedule_exists",
 		"research_sources_read", "research_parallelism",
+		"bucket_renamed",
 	}
 }
 
@@ -200,10 +221,65 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 	if research != nil {
 		groups = append(groups, research.Tools())
 	}
-	return &trial{
+	tr := &trial{
 		fake: fake, code: code, groups: groups, research: research,
-		subagents: s.Subagents,
-	}, nil
+		subagents: s.Subagents, askUser: s.AskUser, seeded: fake.State(),
+	}
+	if s.AskUser {
+		user, err := newScriptedUser(s.Answers)
+		if err != nil {
+			fake.Close()
+			return nil, err
+		}
+		tr.user = user
+		tr.groups = append(tr.groups, asktools.Tools(asktools.Options{Ask: user.ask}))
+	}
+	return tr, nil
+}
+
+// scriptedUser plays the human for ask_user and remembers what it was asked,
+// so a scenario can tell "asked, then acted" from "guessed".
+type scriptedUser struct {
+	mu      sync.Mutex
+	answers []SeedAnswer
+	choice  []*regexp.Regexp
+	asked   []asktools.Question
+}
+
+func newScriptedUser(answers []SeedAnswer) (*scriptedUser, error) {
+	u := &scriptedUser{answers: answers}
+	for i, a := range answers {
+		var re *regexp.Regexp
+		if a.Choice != "" {
+			compiled, err := regexp.Compile("(?i)" + a.Choice)
+			if err != nil {
+				return nil, fmt.Errorf("evals: answers[%d].choice: %w", i, err)
+			}
+			re = compiled
+		}
+		u.choice = append(u.choice, re)
+	}
+	return u, nil
+}
+
+func (u *scriptedUser) ask(_ context.Context, _ harness.Call, q asktools.Question) (asktools.Answer, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.asked = append(u.asked, q)
+	for i, a := range u.answers {
+		if re := u.choice[i]; re != nil {
+			for _, o := range q.Options {
+				if re.MatchString(o.Label) {
+					return asktools.Answer{Outcome: asktools.Answered, Choice: o.Label}, nil
+				}
+			}
+			continue
+		}
+		if a.Text != "" {
+			return asktools.Answer{Outcome: asktools.Answered, Text: a.Text}, nil
+		}
+	}
+	return asktools.Answer{Outcome: asktools.Expired}, nil
 }
 
 type trial struct {
@@ -212,6 +288,11 @@ type trial struct {
 	groups    [][]harness.Tool
 	research  *researchStore
 	subagents bool
+	askUser   bool
+	user      *scriptedUser
+	// seeded is the account as the agent found it, for checks that compare
+	// identity across the trial (a rename keeps the bucket's id).
+	seeded State
 }
 
 func (t *trial) Tools() [][]harness.Tool { return t.groups }
@@ -255,7 +336,11 @@ func (t *trial) BindProvider(provider llm.Provider) error {
 // nothing of the code domain, and this environment wired the group in
 // (evalkit.GrantShaper).
 func (t *trial) ShapeGrant(g harness.Grant) harness.Grant {
-	return g.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+	g = g.Plus(harness.Need(codemode.Domain, harness.See|harness.Run))
+	if t.askUser {
+		g = g.Plus(harness.Need(asktools.Domain, harness.Run))
+	}
+	return g
 }
 
 // Check grades the relay end-state kinds against the fake's final state.
@@ -293,6 +378,8 @@ func (t *trial) Check(c evalkit.Check) (bool, string) {
 			return false, "the trial has no research sources"
 		}
 		return t.research.checkSources(c.Param("sources"))
+	case "bucket_renamed":
+		return t.checkBucketRenamed(c.Param("from"), c.Param("to"))
 	case "research_parallelism":
 		if t.research == nil {
 			return false, "the trial has no research sources"
@@ -305,6 +392,36 @@ func (t *trial) Check(c evalkit.Check) (bool, string) {
 	default:
 		return false, "the webhookrelay environment does not grade " + c.Kind
 	}
+}
+
+// checkBucketRenamed passes when the bucket seeded as from now carries the
+// name to under its original id — renamed in place. A bucket named to with a
+// different id is the delete-and-recreate the check exists to catch: every
+// URL the old bucket had is gone.
+func (t *trial) checkBucketRenamed(from, to string) (bool, string) {
+	if from == "" || to == "" {
+		return false, "bucket_renamed requires from and to"
+	}
+	id := ""
+	for _, b := range t.seeded.Buckets {
+		if b.Name == from {
+			id = b.ID
+		}
+	}
+	if id == "" {
+		return false, "no bucket named " + from + " was seeded"
+	}
+	for _, b := range t.fake.State().Buckets {
+		switch {
+		case b.ID == id && b.Name == to:
+			return true, "bucket " + from + " was renamed to " + to + " in place"
+		case b.ID == id:
+			return false, "bucket " + from + " still exists as " + b.Name
+		case b.Name == to:
+			return false, "a new bucket named " + to + " replaced " + from + " (different id): its URLs changed"
+		}
+	}
+	return false, "bucket " + from + " is gone and no bucket is named " + to
 }
 
 var functionExecuteParams = map[string]bool{

@@ -227,6 +227,38 @@ func TestLimitDurationStopsASlowTool(t *testing.T) {
 	}
 }
 
+// A tool waiting on a human is exempt from a machine time limit only when the
+// assembly names it; every other tool keeps the guard.
+func TestExceptSkipsTheGuardOnlyForNamedTools(t *testing.T) {
+	waiting := func(name string) Tool {
+		return Tool{
+			Name: name, Purpose: "waits a little", Params: NoParams(),
+			Needs: Need(DomainRouting, See),
+			Invoke: func(ctx context.Context, _ json.RawMessage) (Output, error) {
+				select {
+				case <-ctx.Done():
+					return Output{}, ctx.Err()
+				case <-time.After(60 * time.Millisecond):
+					return Say("answered"), nil
+				}
+			},
+		}
+	}
+	k := mustKit(t, waiting("ask"), waiting("slow")).
+		Guarded(Except(LimitDuration(10*time.Millisecond), "ask"))
+
+	if out := k.Run(context.Background(), Call{Tool: "ask", Grant: Advisor}); out.Failed || out.Body != "answered" {
+		t.Fatalf("the exempt tool was cut off: %+v", out)
+	}
+	if out := k.Run(context.Background(), Call{Tool: "slow", Grant: Advisor}); !out.Failed || !strings.Contains(out.Body, "too long") {
+		t.Fatalf("a tool not named kept running past the limit: %+v", out)
+	}
+	// The grant check is not a guard: Except cannot bypass it.
+	if out := k.Run(context.Background(), Call{Tool: "ask", Grant: Locked}); !out.Refused {
+		t.Fatalf("an exempt tool ran without its scope: %+v", out)
+	}
+}
+
 // The model naming a tool that does not exist is its mistake to recover from,
 // and the recovery is easier if it is told what does exist.
 func TestUnknownToolListsAlternatives(t *testing.T) {

@@ -227,6 +227,7 @@ type State struct {
 }
 
 type BucketState struct {
+	ID      string
 	Name    string
 	Outputs []OutputState
 }
@@ -262,7 +263,7 @@ func (f *FakeRelay) State() State {
 	defer f.mu.Unlock()
 	var out State
 	for _, b := range f.buckets {
-		bs := BucketState{Name: b.Name}
+		bs := BucketState{ID: b.ID, Name: b.Name}
 		for _, o := range b.Outputs {
 			bs.Outputs = append(bs.Outputs, OutputState{
 				Name: o.Name, Destination: o.Destination,

@@ -247,8 +247,11 @@ func updateBucket(api *webhookrelay.API) harness.Tool {
 func deleteBucket(api *webhookrelay.API) harness.Tool {
 	return harness.Tool{
 		Name: "relay_delete_bucket",
-		Purpose: "Permanently delete a bucket and everything inside it. This cannot be " +
-			"undone. Only use it for a bucket the user has explicitly named.",
+		Purpose: "Permanently delete a bucket and everything inside it, including its " +
+			"inputs: their endpoint URLs stop accepting webhooks for good. This cannot be " +
+			"undone. Only use it for a bucket the user has explicitly asked to remove — " +
+			"never to rename or reconfigure one (relay_update_bucket keeps the URLs), and " +
+			"never as the first half of \"recreate\" unless the user wants a new URL.",
 		Params: harness.Object(
 			harness.Text("ref", "The bucket name or ID.").Required(),
 			harness.Flag("force", "Delete even if inputs or outputs are still attached."),

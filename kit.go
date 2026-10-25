@@ -270,6 +270,28 @@ func LimitDuration(d time.Duration) Guard {
 	}
 }
 
+// Except applies g to every call except those to the named tools, which pass
+// straight to the next runner. It exists for the few tools whose nature
+// contradicts a kit-wide guard: a tool that waits on a human (tools/ask) must
+// not be cut off by LimitDuration, which bounds machine work — the human's
+// wait has its own deadline, set by the host. Keep the list short and name it
+// at the assembly, where a reviewer reads the guard chain.
+func Except(g Guard, tools ...string) Guard {
+	skip := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		skip[t] = true
+	}
+	return func(next Runner) Runner {
+		guarded := g(next)
+		return func(ctx context.Context, call Call) Output {
+			if skip[call.Tool] {
+				return next(ctx, call)
+			}
+			return guarded(ctx, call)
+		}
+	}
+}
+
 // LimitOutput caps what any single tool result feeds the model. Individual
 // tools should clip their own output thoughtfully; this guard is the backstop
 // that makes the ceiling kit-wide, because the one tool nobody clipped is the
