@@ -27,9 +27,10 @@ import (
 )
 
 const (
-	defaultTTL      = 30 * time.Minute
-	defaultMaxBytes = 96 << 10
-	defaultTimeout  = 15 * time.Second
+	defaultTTL             = 30 * time.Minute
+	defaultMaxBytes        = 96 << 10
+	defaultTimeout         = 15 * time.Second
+	defaultMaxCacheEntries = 256
 )
 
 var (
@@ -51,9 +52,10 @@ type Options struct {
 	// Client overrides the SSRF-guarded default. Supply one only when it
 	// enforces equivalent address restrictions; it is mainly a deterministic
 	// test seam.
-	Client   *http.Client
-	CacheTTL time.Duration
-	MaxBytes int64
+	Client          *http.Client
+	CacheTTL        time.Duration
+	MaxBytes        int64
+	MaxCacheEntries int
 }
 
 type source struct {
@@ -68,12 +70,15 @@ type cacheEntry struct {
 	lastModified string
 }
 
+type allowedHostKey struct{}
+
 // Catalog owns the authorized sources and their shared response cache.
 type Catalog struct {
-	sources  map[string]source
-	client   *http.Client
-	ttl      time.Duration
-	maxBytes int64
+	sources         map[string]source
+	client          *http.Client
+	ttl             time.Duration
+	maxBytes        int64
+	maxCacheEntries int
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
@@ -121,7 +126,14 @@ func New(opts Options) (*Catalog, error) {
 	}
 	priorRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" || !allowedHosts[strings.ToLower(req.URL.Host)] || req.URL.User != nil {
+		reqHost := strings.ToLower(req.URL.Host)
+		// Pin redirects to the specific source's origin when present on the
+		// request context, preventing cross-source redirect hopping.
+		if pinned, ok := req.Context().Value(allowedHostKey{}).(string); ok && pinned != "" {
+			if req.URL.Scheme != "https" || reqHost != pinned || req.URL.User != nil {
+				return fmt.Errorf("knowledge: redirect left the authorized source origin")
+			}
+		} else if req.URL.Scheme != "https" || !allowedHosts[reqHost] || req.URL.User != nil {
 			return fmt.Errorf("knowledge: redirect left an authorized origin")
 		}
 		if priorRedirect != nil {
@@ -141,7 +153,15 @@ func New(opts Options) (*Catalog, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxBytes
 	}
-	return &Catalog{sources: sources, client: client, ttl: ttl, maxBytes: maxBytes, cache: make(map[string]cacheEntry), misses: make(map[string]time.Time)}, nil
+	maxCache := opts.MaxCacheEntries
+	if maxCache <= 0 {
+		maxCache = defaultMaxCacheEntries
+	}
+	return &Catalog{
+		sources: sources, client: client, ttl: ttl,
+		maxBytes: maxBytes, maxCacheEntries: maxCache,
+		cache: make(map[string]cacheEntry), misses: make(map[string]time.Time),
+	}, nil
 }
 
 // Tools returns a catalog index reader and an authorized child-page reader.
@@ -186,7 +206,7 @@ func (c *Catalog) index(ctx context.Context, args json.RawMessage) (harness.Outp
 	if !ok {
 		return harness.Problem("unknown knowledge source %q", a.Source), nil
 	}
-	body, err := c.fetch(ctx, src.index.String())
+	body, err := c.fetch(ctx, src, src.index.String())
 	if err != nil {
 		return harness.Problem("Could not read knowledge source %s: %v", src.name, err), nil
 	}
@@ -240,7 +260,7 @@ func (c *Catalog) read(ctx context.Context, args json.RawMessage) (harness.Outpu
 	if err != nil {
 		return harness.Problem("%v", err), nil
 	}
-	body, from, err := c.fetchPage(ctx, target)
+	body, from, err := c.fetchPage(ctx, src, target)
 	if err != nil {
 		return harness.Problem("Could not read %s: %v. Tell the user this page could not be read; "+
 			"do not answer from memory as if it had been.", target, err), nil
@@ -260,10 +280,10 @@ func (c *Catalog) read(ctx context.Context, args json.RawMessage) (harness.Outpu
 // returned to the model. The sibling is derived from the already-authorized
 // URL by rewriting its path only, so it stays on the same origin and the
 // redirect guard still applies to it.
-func (c *Catalog) fetchPage(ctx context.Context, target string) (body, from string, err error) {
+func (c *Catalog) fetchPage(ctx context.Context, src source, target string) (body, from string, err error) {
 	sibling := markdownSibling(target)
 	if sibling != "" && !c.missing(sibling) {
-		body, sibErr := c.fetch(ctx, sibling)
+		body, sibErr := c.fetch(ctx, src, sibling)
 		if sibErr == nil {
 			return body, sibling, nil
 		}
@@ -279,7 +299,7 @@ func (c *Catalog) fetchPage(ctx context.Context, target string) (body, from stri
 			c.mu.Unlock()
 		}
 	}
-	body, err = c.fetch(ctx, target)
+	body, err = c.fetch(ctx, src, target)
 	if err != nil {
 		if errors.Is(err, errNotText) && sibling != "" {
 			return "", "", fmt.Errorf("the page is HTML and has no markdown version at %s", sibling)
@@ -358,7 +378,7 @@ func textual(contentType string, body []byte) bool {
 }
 
 func (c *Catalog) authorized(ctx context.Context, src source, raw string) (string, error) {
-	indexBody, err := c.fetch(ctx, src.index.String())
+	indexBody, err := c.fetch(ctx, src, src.index.String())
 	if err != nil {
 		return "", fmt.Errorf("could not refresh %s index: %w", src.name, err)
 	}
@@ -378,7 +398,7 @@ func (c *Catalog) authorized(ctx context.Context, src source, raw string) (strin
 func normalizeLink(index *url.URL, raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(strings.Trim(raw, "<>")))
 	if err != nil {
-		return "", fmt.Errorf("invalid knowledge URL: %v", err)
+		return "", fmt.Errorf("invalid knowledge URL: %w", err)
 	}
 	u = index.ResolveReference(u)
 	u.Fragment = ""
@@ -388,7 +408,7 @@ func normalizeLink(index *url.URL, raw string) (string, error) {
 	return u.String(), nil
 }
 
-func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
+func (c *Catalog) fetch(ctx context.Context, src source, target string) (string, error) {
 	now := time.Now()
 	c.mu.Lock()
 	entry, cached := c.cache[target]
@@ -398,15 +418,20 @@ func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
 	}
 	c.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	reqCtx := context.WithValue(ctx, allowedHostKey{}, strings.ToLower(src.index.Host))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Accept", "text/markdown, text/plain;q=0.9")
 	req.Header.Set("User-Agent", "agent-server-harness-knowledge/1.0")
 	if cached {
-		req.Header.Set("If-None-Match", entry.etag)
-		req.Header.Set("If-Modified-Since", entry.lastModified)
+		if entry.etag != "" {
+			req.Header.Set("If-None-Match", entry.etag)
+		}
+		if entry.lastModified != "" {
+			req.Header.Set("If-Modified-Since", entry.lastModified)
+		}
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -442,9 +467,33 @@ func (c *Catalog) fetch(ctx context.Context, target string) (string, error) {
 		etag: resp.Header.Get("ETag"), lastModified: resp.Header.Get("Last-Modified"),
 	}
 	c.mu.Lock()
-	c.cache[target] = entry
+	c.storeCacheLocked(target, entry, now)
 	c.mu.Unlock()
 	return entry.body, nil
+}
+
+func (c *Catalog) storeCacheLocked(target string, entry cacheEntry, now time.Time) {
+	if _, exists := c.cache[target]; !exists && len(c.cache) >= c.maxCacheEntries {
+		// Evict expired entries first; if still full, drop the oldest entry.
+		for k, v := range c.cache {
+			if now.Sub(v.fetchedAt) >= c.ttl {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= c.maxCacheEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range c.cache {
+				if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
+					oldestKey, oldestAt = k, v.fetchedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.cache, oldestKey)
+			}
+		}
+	}
+	c.cache[target] = entry
 }
 
 func untrusted(source, body string) string {

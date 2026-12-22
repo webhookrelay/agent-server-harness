@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	harness "github.com/webhookrelay/agent-server-harness"
 )
@@ -319,7 +320,7 @@ func fetchTool(client *http.Client) harness.Tool {
 
 			text := string(raw)
 			if len(raw) > maxFetchBytes {
-				text = string(raw[:maxFetchBytes]) + "\n\n…[truncated]"
+				text = clipUTF8(text, maxFetchBytes) + "\n\n…[truncated]"
 			}
 			return harness.Say(fmt.Sprintf("%sSource: %s\n\n%s", untrustedBanner, target, text)).
 				As("read %s", target.Host), nil
@@ -331,5 +332,19 @@ func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return clipUTF8(s, n) + "…"
+}
+
+func clipUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
 }

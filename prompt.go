@@ -171,14 +171,11 @@ func describeGrant(g, askable Grant) string {
 	var out strings.Builder
 	out.WriteString("## This session\n\n")
 
-	canChange := g.Permits(Need(DomainRouting, Change)) ||
-		g.Permits(Need(DomainFunctions, Change)) ||
-		g.Permits(Need(DomainSchedules, Change))
-	canDrop := g.Permits(Need(DomainRouting, Drop)) ||
-		g.Permits(Need(DomainFunctions, Drop)) ||
-		g.Permits(Need(DomainSchedules, Drop))
-	// What approval could add beyond the grant itself.
-	askDrop := !canDrop && len(askableScopes(g, askable)) > 0
+	canChange := hasNonNoteAccess(g, Change)
+	canDrop := hasNonNoteAccess(g, Drop)
+	extra := askableScopes(g, askable)
+	askChange := !canChange && scopesHaveAccess(extra, Change)
+	askDrop := !canDrop && scopesHaveAccess(extra, Drop)
 
 	switch {
 	case canChange && askDrop:
@@ -193,6 +190,13 @@ func describeGrant(g, askable Grant) string {
 			"Before a change that affects live traffic, say in one sentence what you are " +
 			"about to do. Afterwards, report what exists now, including any endpoint URL " +
 			"the user needs.")
+	case !canChange && (askChange || askDrop):
+		out.WriteString("You can inspect the account, read the documentation and search the " +
+			"web freely. Changes or deletions require the user's explicit approval, and you " +
+			"can ask for it: when the user asks for one of the approvable actions listed " +
+			"below, say what you are about to do and call the tool — the host will ask the " +
+			"user to confirm and run it only if they allow it. Never work around a declined " +
+			"approval; if they decline, do as they say.")
 	case !canChange:
 		out.WriteString("You are in read-only mode. You can inspect the account, read the " +
 			"documentation and search the web, but you cannot change anything. If the user " +
@@ -224,7 +228,7 @@ func describeGrant(g, askable Grant) string {
 	} else {
 		out.WriteString(strings.Join(parts, ", ") + ".")
 	}
-	if extra := askableScopes(g, askable); len(extra) > 0 {
+	if len(extra) > 0 {
 		names := make([]string, 0, len(extra))
 		for _, s := range extra {
 			names = append(names, s.String())
@@ -232,6 +236,30 @@ func describeGrant(g, askable Grant) string {
 		out.WriteString(" With the user's approval, asked for per call: " + strings.Join(names, ", ") + ".")
 	}
 	return out.String()
+}
+
+func hasNonNoteAccess(g Grant, access Access) bool {
+	for _, s := range g.Scopes() {
+		if s.Domain == DomainNotes {
+			continue
+		}
+		if s.Access&access != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func scopesHaveAccess(scopes []Scope, access Access) bool {
+	for _, s := range scopes {
+		if s.Domain == DomainNotes {
+			continue
+		}
+		if s.Access&access != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // askableScopes is the access in askable that g does not already permit.

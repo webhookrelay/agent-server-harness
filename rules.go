@@ -74,21 +74,28 @@ type compiledRule struct {
 }
 
 // wildcard compiles a shell-style pattern: * is the only metacharacter.
-// An empty pattern matches nothing, so an incomplete rule fails closed for
-// the rule (it never fires) rather than blocking everything.
+// An empty or uncompilable (e.g. invalid UTF-8) pattern matches nothing rather
+// than panicking the host process.
 func wildcard(pattern string, caseInsensitive bool) *regexp.Regexp {
+	never := regexp.MustCompile(`\A\z.`) // matches nothing
 	if pattern == "" {
-		return regexp.MustCompile(`\A\z.`) // matches nothing
+		return never
 	}
 	parts := strings.Split(pattern, "*")
 	for i, p := range parts {
 		parts[i] = regexp.QuoteMeta(p)
 	}
-	expr := `\A` + strings.Join(parts, ".*") + `\z`
+	// (?s) lets * span newlines so multiline JSON or strings with embedded
+	// newlines cannot bypass a Restrict rule.
+	expr := `(?s)\A` + strings.Join(parts, ".*") + `\z`
 	if caseInsensitive {
 		expr = "(?i)" + expr
 	}
-	return regexp.MustCompile(expr)
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return never
+	}
+	return re
 }
 
 // argValue extracts the value a rule tests. A named field reads the

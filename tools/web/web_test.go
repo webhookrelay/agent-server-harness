@@ -37,7 +37,7 @@ func exaServer(t *testing.T, body string) (*httptest.Server, *map[string]any) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "secret", r.Header.Get("x-api-key"))
 		require.NoError(t, json.NewDecoder(r.Body).Decode(captured))
-		w.Write([]byte(body))
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(srv.Close)
 	return srv, captured

@@ -239,7 +239,6 @@ type Session struct {
 
 	in     chan AdmittedPrompt
 	out    chan Event
-	widen  chan Scope
 	closed sync.Once
 
 	activeMu     sync.Mutex
@@ -247,8 +246,10 @@ type Session struct {
 	queued       int
 	cancelQueued int
 
-	// grant and history are owned by the run goroutine. Widen posts to the
-	// widen channel rather than touching grant, so there is exactly one writer.
+	// grantMu protects grant so Session.Grant and Session.Widen are race-free
+	// and never deadlock when Widen is invoked synchronously inside an AskCall
+	// guard. history is owned solely by the run goroutine.
+	grantMu sync.RWMutex
 	grant   Grant
 	history []llm.Message
 	repeats repeatTracker
@@ -341,7 +342,6 @@ func NewSession(ctx context.Context, setup Setup, budget Budget) (*Session, erro
 			"grant", setup.Grant.Label(), "provider", setup.Provider.Name()),
 		in:             make(chan AdmittedPrompt, queueSize),
 		out:            make(chan Event, 32),
-		widen:          make(chan Scope, 4),
 		cacheBaselines: make(map[string]cacheBaseline),
 		children:       newChildRegistry(),
 		// The seed is copied so a caller reusing its slice cannot mutate a
@@ -375,17 +375,24 @@ func (s *Session) Widen(scope Scope) error {
 	if err := scope.valid(); err != nil {
 		return err
 	}
-	select {
-	case s.widen <- scope:
-		return nil
-	case <-s.ctx.Done():
+	if s.ctx.Err() != nil {
 		return ErrSessionEnd
 	}
+	s.grantMu.Lock()
+	s.grant = s.grant.Plus(scope)
+	updated := s.grant
+	s.grantMu.Unlock()
+	s.log.Info("grant widened", "scope", scope.String(), "grant", updated.String())
+	return nil
 }
 
-// Grant reports the session's current grant. It is a snapshot: a Widen in
-// flight may not be reflected yet.
-func (s *Session) Grant() Grant { return s.grant }
+// Grant reports a snapshot of the session's current grant. Safe for concurrent
+// use from any goroutine.
+func (s *Session) Grant() Grant {
+	s.grantMu.RLock()
+	defer s.grantMu.RUnlock()
+	return s.grant
+}
 
 // Send queues a user message. A small bounded queue lets a UI submit a follow-up
 // while the current turn is wrapping up; it blocks only when that queue is full.
@@ -519,29 +526,11 @@ func (s *Session) run() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case scope := <-s.widen:
-			s.grant = s.grant.Plus(scope)
-			s.log.Info("grant widened", "scope", scope.String(), "grant", s.grant.String())
 		case prompt, ok := <-s.in:
 			if !ok {
 				return
 			}
-			s.drain()
 			s.turn(prompt)
-		}
-	}
-}
-
-// drain applies any elevation that arrived while the session was idle, so a
-// turn always starts from the newest grant.
-func (s *Session) drain() {
-	for {
-		select {
-		case scope := <-s.widen:
-			s.grant = s.grant.Plus(scope)
-			s.log.Info("grant widened", "scope", scope.String(), "grant", s.grant.String())
-		default:
-			return
 		}
 	}
 }
@@ -714,7 +703,6 @@ const stepLimitNotice = HostNoticePrefix + "You have reached the final step for 
 // The second return reports whether the model delivered its own wrap-up after
 // exhausting the step budget.
 func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, bool) {
-	tools := toolDefs(s.setup.Kit.Available(s.grant.Plus(s.setup.Askable.Scopes()...)))
 	recoveredOverflow := false
 	// finishChecked limits FinishCheck to once per turn; noticeAt indexes the
 	// notice it appended, or -1.
@@ -737,19 +725,28 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			return StopCauseStoreFail, false
 		}
 
+		// Re-read the current grant each iteration so mid-turn Widen calls
+		// (e.g. Approve & Remember) take effect immediately. For an unchanged
+		// grant, Available produces the exact same sorted list and cache key.
+		tools := toolDefs(s.setup.Kit.Available(s.Grant().Plus(s.setup.Askable.Scopes()...)))
+
 		// The last budgeted step is the wrap-up: no tools, an explicit notice,
 		// and whatever the model says stands as its honest account of the turn.
 		finale := iteration == s.budget.MaxIterations && iteration > 1
 		callTools := tools
+		reqMessages := s.history
 		if finale {
 			s.log.Info("final step; asking the model to wrap up")
-			s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: stepLimitNotice})
+			// Pass the wrap-up notice in the request without mutating s.history
+			// until inference succeeds, so a failed or overflowed finale never
+			// leaves a dangling synthetic user message in history.
+			reqMessages = append(append([]llm.Message(nil), s.history...), llm.Message{Role: llm.RoleUser, Text: stepLimitNotice})
 			callTools = nil
 		}
 
 		resp, err := s.inferWith(ctx, llm.Request{
 			System:    s.setup.Prompt,
-			Messages:  s.withTurnContext(s.history),
+			Messages:  s.withTurnContext(reqMessages),
 			Tools:     callTools,
 			MaxTokens: s.budget.MaxOutputTokens,
 		}, "agent", func(delta string) {
@@ -762,6 +759,9 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			if llm.IsContextOverflow(err) && s.setup.Compact != nil && !recoveredOverflow {
 				recoveredOverflow = true
 				if cErr := s.compact(ctx, totals); cErr == nil {
+					// Compaction recovered the failed step; retry the same
+					// iteration rather than burning one step of MaxIterations.
+					iteration--
 					continue
 				}
 				s.log.Warn("could not compact after overflow")
@@ -775,6 +775,9 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 		totals.CacheWrite += resp.Usage.CacheWrite
 		s.lastUsage = resp.Usage
 
+		if finale {
+			s.history = append(s.history, llm.Message{Role: llm.RoleUser, Text: stepLimitNotice})
+		}
 		s.history = append(s.history, s.visibleMessage(resp.Message))
 		if err := s.checkpoint(s.history); err != nil {
 			s.persistenceError(err)
@@ -799,6 +802,10 @@ func (s *Session) loop(ctx context.Context, totals *UsageTotals) (StopCause, boo
 			if len(resp.Message.ToolCalls) > 0 {
 				s.history = append(s.history, unrunResults(resp.Message.ToolCalls,
 					"This call was not run: the turn's step limit was reached."))
+				if err := s.checkpoint(s.history); err != nil {
+					s.persistenceError(err)
+					return StopCauseStoreFail, false
+				}
 			}
 			return StopCauseMaxIter, resp.Message.Text != ""
 		}
@@ -932,7 +939,7 @@ func (s *Session) runCalls(ctx context.Context, calls []llm.ToolCall, iteration 
 			redactToolInput: s.setup.RedactToolInput,
 		})
 		out := s.setup.Kit.Run(callCtx, Call{
-			Tool: call.Name, Args: call.Input, Grant: s.grant,
+			Tool: call.Name, Args: call.Input, Grant: s.Grant(),
 			CallID: call.ID, TurnID: s.currentTurnID, RequestID: s.currentRequestID, Iteration: iteration,
 		})
 

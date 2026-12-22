@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,7 +63,10 @@ type Provider struct {
 
 // New builds a provider.
 func New(cfg Config) *Provider {
-	var opts []option.RequestOption
+	// Disable the SDK's own retry loop so the harness loop owns retries,
+	// EventRetry emission, Retry-After delays, and per-attempt InferenceTrace
+	// telemetry without multiplying attempt counts.
+	opts := []option.RequestOption{option.WithMaxRetries(0)}
 	if cfg.APIKey != "" {
 		opts = append(opts, option.WithAPIKey(cfg.APIKey))
 	}
@@ -164,13 +168,19 @@ func (p *Provider) params(req llm.Request) (anthropic.MessageNewParams, error) {
 }
 
 func responseFromMessage(resp *anthropic.Message) (*llm.Response, error) {
+	// Normalize InputTokens to total prompt tokens (uncached + cache_read +
+	// cache_write), matching OpenAI's prompt_tokens convention so context
+	// estimates, token budgets, and cache hit rates stay accurate even when
+	// uncached input exceeds cached tokens.
+	cacheRead := int(resp.Usage.CacheReadInputTokens)
+	cacheWrite := int(resp.Usage.CacheCreationInputTokens)
 	out := &llm.Response{
 		StopReason: fromAnthropicStopReason(resp.StopReason),
 		Usage: llm.Usage{
-			InputTokens:  int(resp.Usage.InputTokens),
+			InputTokens:  int(resp.Usage.InputTokens) + cacheRead + cacheWrite,
 			OutputTokens: int(resp.Usage.OutputTokens),
-			CacheRead:    int(resp.Usage.CacheReadInputTokens),
-			CacheWrite:   int(resp.Usage.CacheCreationInputTokens),
+			CacheRead:    cacheRead,
+			CacheWrite:   cacheWrite,
 		},
 	}
 	if resp.StopReason == anthropic.StopReasonRefusal {
@@ -231,13 +241,32 @@ func toAnthropicTools(tools []llm.ToolDef) []anthropic.ToolUnionParam {
 	for _, t := range tools {
 		schema := anthropic.ToolInputSchemaParam{}
 		if len(t.Schema) > 0 {
-			var decoded struct {
-				Properties map[string]any `json:"properties"`
-				Required   []string       `json:"required"`
-			}
-			if err := json.Unmarshal(t.Schema, &decoded); err == nil {
-				schema.Properties = decoded.Properties
-				schema.Required = decoded.Required
+			var raw map[string]any
+			if err := json.Unmarshal(t.Schema, &raw); err == nil {
+				if props, ok := raw["properties"]; ok {
+					schema.Properties = props
+				}
+				if reqs, ok := raw["required"].([]any); ok {
+					required := make([]string, 0, len(reqs))
+					for _, r := range reqs {
+						if s, ok := r.(string); ok {
+							required = append(required, s)
+						}
+					}
+					schema.Required = required
+				}
+				// Preserve full JSON Schema keywords ($defs, anyOf,
+				// additionalProperties, etc.) for host-bridged schemas.
+				extra := make(map[string]any)
+				for k, v := range raw {
+					if k == "type" || k == "properties" || k == "required" {
+						continue
+					}
+					extra[k] = v
+				}
+				if len(extra) > 0 {
+					schema.ExtraFields = extra
+				}
 			}
 		}
 		tool := anthropic.ToolParam{
@@ -338,9 +367,13 @@ func classifyError(err error) error {
 		case apiErr.StatusCode == 400 && strings.Contains(strings.ToLower(apiErr.Error()), "prompt is too long"),
 			apiErr.StatusCode == 413:
 			return llm.ContextOverflow(err)
-		case apiErr.StatusCode == 408, apiErr.StatusCode == 409, apiErr.StatusCode == 429:
-			return llm.Retryable(err)
-		case apiErr.StatusCode >= 500:
+		case apiErr.StatusCode == 408, apiErr.StatusCode == 409, apiErr.StatusCode == 429,
+			apiErr.StatusCode >= 500:
+			if apiErr.Response != nil {
+				if after, ok := retryAfter(apiErr.Response.Header.Get("Retry-After")); ok {
+					return llm.RetryableAfter(err, after)
+				}
+			}
 			return llm.Retryable(err)
 		default:
 			return err
@@ -351,4 +384,19 @@ func classifyError(err error) error {
 	}
 	// Connection-level failures reach here untyped; treat them as transient.
 	return llm.Retryable(err)
+}
+
+func retryAfter(header string) (time.Duration, bool) {
+	if header == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		if d := time.Until(at); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
 }

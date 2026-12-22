@@ -1,0 +1,66 @@
+run:
+  timeout: 5m
+
+linters:
+  disable-all: true
+  enable:
+    - depguard
+    - errcheck
+    - errorlint
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+linters-settings:
+  depguard:
+    rules:
+      root-no-tools-or-workspace:
+        files:
+          - "!**/cmd/**"
+          - "!**/evalkit/**"
+          - "!**/evals/**"
+          - "!**/examples/**"
+          - "!**/harnesstest/**"
+          - "!**/llm/**"
+          - "!**/memory/**"
+          - "!**/observe/**"
+          - "!**/playbooks/**"
+          - "!**/sessionreview/**"
+          - "!**/sessionstore/**"
+          - "!**/specialists/**"
+          - "!**/subagents/**"
+          - "!**/tools/**"
+          - "!**/workspace/**"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/webhookrelay/agent-server-harness/tools"
+            desc: "Invariant 1: root harness must never import tools/*"
+          - pkg: "github.com/webhookrelay/agent-server-harness/workspace"
+            desc: "Invariant 1: root harness must never import workspace"
+      workspace-no-os:
+        files:
+          - "**/workspace/*.go"
+          - "!**/workspace/*_test.go"
+        deny:
+          - pkg: "os"
+            desc: "Invariant 6: workspace is an in-memory store and must never import os"
+      core-no-vendor-llm-sdk:
+        files:
+          - "!**/llm/anthropicprov/*.go"
+        deny:
+          - pkg: "github.com/anthropics/anthropic-sdk-go"
+            desc: "Vendor LLM SDKs are isolated to llm/<provider> packages"
+      core-no-product-sdk:
+        files:
+          - "!**/examples/**/*.go"
+          - "!**/evals/*.go"
+          - "!**/cmd/**/*.go"
+        deny:
+          - pkg: "github.com/webhookrelay/webhookrelay-go"
+            desc: "Product SDKs belong in examples/ and evals/, never in the generic core"
+
+issues:
+  exclude-dirs:
+    - vendor
+    - skills

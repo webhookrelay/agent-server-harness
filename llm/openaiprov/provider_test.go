@@ -3,6 +3,7 @@ package openaiprov
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,7 +194,7 @@ func TestEmptyTurnIsFlagged(t *testing.T) {
 	_, err := p.Infer(context.Background(), llm.Request{
 		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
 	})
-	if err != llm.ErrNoContent {
+	if !errors.Is(err, llm.ErrNoContent) {
 		t.Fatalf("an empty turn should surface ErrNoContent, got %v", err)
 	}
 }
@@ -286,5 +287,45 @@ func TestAnUnsendableAttachmentFailsTheRequest(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("an unsupported media type must fail loudly, not be dropped")
+	}
+}
+
+// Invariant 8: a turn truncated at max_tokens with pending tool calls must
+// report StopMaxTokens — never StopToolUse — so half-written calls never run.
+func TestTruncatedAndFilteredToolCallsPreserveStopReason(t *testing.T) {
+	truncated := `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"relay_buckets","arguments":"{\"name\":\"trun"}}]},"finish_reason":"length"}],"usage":{}}`
+	p := serve(t, 200, truncated, nil)
+	resp, err := p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StopReason != llm.StopMaxTokens {
+		t.Fatalf("truncated turn with tool calls mapped to %s, want %s", resp.StopReason, llm.StopMaxTokens)
+	}
+
+	filtered := `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"relay_buckets","arguments":"{}"}}]},"finish_reason":"content_filter"}],"usage":{}}`
+	p = serve(t, 200, filtered, nil)
+	resp, err = p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StopReason != llm.StopRefusal {
+		t.Fatalf("filtered turn with tool calls mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
+	}
+
+	emptyFiltered := `{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{}}`
+	p = serve(t, 200, emptyFiltered, nil)
+	resp, err = p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("empty content_filter must surface StopRefusal, not error: %v", err)
+	}
+	if resp.StopReason != llm.StopRefusal {
+		t.Fatalf("empty filtered turn mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
 	}
 }

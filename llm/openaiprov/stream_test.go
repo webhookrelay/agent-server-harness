@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webhookrelay/agent-server-harness/llm"
 )
@@ -128,4 +129,55 @@ func TestStreamRequestsUsageAccounting(t *testing.T) {
 func readJSONBody(r *http.Request, v any) error {
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func TestStreamValidatesAttachments(t *testing.T) {
+	p := sseServer(t, `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+	_, err := p.InferStream(context.Background(), llm.Request{
+		Messages: []llm.Message{{
+			Role:        llm.RoleUser,
+			Text:        "look",
+			Attachments: []llm.Attachment{{MediaType: "text/csv", Data: []byte("a,b")}},
+		}},
+	}, nil)
+	if err == nil {
+		t.Fatal("InferStream must validate attachments just like Infer")
+	}
+}
+
+func TestStreamTruncatedToolCallReportsStopMaxTokens(t *testing.T) {
+	p := sseServer(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"relay_buckets","arguments":"{\"name\":\"half"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"length"}]}`,
+	)
+	resp, err := p.InferStream(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StopReason != llm.StopMaxTokens {
+		t.Fatalf("truncated streamed tool call mapped to %s, want %s", resp.StopReason, llm.StopMaxTokens)
+	}
+
+	p = sseServer(t, `{"choices":[{"delta":{},"finish_reason":"content_filter"}]}`)
+	resp, err = p.InferStream(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("empty streamed content_filter must surface StopRefusal, not error: %v", err)
+	}
+	if resp.StopReason != llm.StopRefusal {
+		t.Fatalf("empty streamed filtered turn mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
+	}
+}
+
+func FuzzConsumeStream(f *testing.F) {
+	f.Add("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	f.Add("data: not-json\n\n")
+	f.Add(": keep-alive\n\n")
+	p := New(Config{BaseURL: "http://example.invalid", Model: "fuzz"})
+	f.Fuzz(func(t *testing.T, payload string) {
+		_, _ = p.consumeStream(strings.NewReader(payload), func(string) {}, time.Now())
+	})
 }

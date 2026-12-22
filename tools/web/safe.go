@@ -33,10 +33,15 @@ var blockedNets = func() []*net.IPNet {
 		"224.0.0.0/4",    // multicast
 		"240.0.0.0/4",    // reserved
 		"::1/128",        // loopback
+		"100::/64",       // discard-only (RFC 6666)
+		"2001::/32",      // Teredo (encapsulates IPv4)
+		"2002::/16",      // 6to4 (encapsulates IPv4)
+		"64:ff9b::/96",   // NAT64 well-known prefix
+		"64:ff9b:1::/48", // NAT64 local-use prefix (RFC 8215)
 		"fc00::/7",       // unique local
 		"fe80::/10",      // link-local
+		"fec0::/10",      // deprecated site-local
 		"ff00::/8",       // multicast
-		"64:ff9b::/96",   // NAT64
 	}
 	out := make([]*net.IPNet, 0, len(cidrs))
 	for _, c := range cidrs {

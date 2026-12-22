@@ -17,8 +17,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	harness "github.com/webhookrelay/agent-server-harness"
+	webtools "github.com/webhookrelay/agent-server-harness/tools/web"
 )
 
 const (
@@ -42,9 +44,28 @@ type Options struct {
 func Tools(opts Options) []harness.Tool {
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Timeout: httpTimeout}
+		client = defaultClient()
 	}
 	return []harness.Tool{fetchTool(client)}
+}
+
+func defaultClient() *http.Client {
+	client := webtools.SafeClient(httpTimeout)
+	prior := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || req.URL.User != nil || !allowedHost(req.URL.Hostname()) {
+			return fmt.Errorf("docs_read: redirect left %s", host)
+		}
+		if prior != nil {
+			return prior(req, via)
+		}
+		return nil
+	}
+	return client
+}
+
+func allowedHost(h string) bool {
+	return strings.EqualFold(h, host) || strings.EqualFold(h, "www."+host)
 }
 
 func fetchTool(client *http.Client) harness.Tool {
@@ -99,7 +120,11 @@ func fetchTool(client *http.Client) harness.Tool {
 
 			text := string(body)
 			if len(body) > maxBytes {
-				text = string(body[:maxBytes]) + "\n\n…[truncated]"
+				cut := maxBytes
+				for cut > 0 && !utf8.ValidString(text[:cut]) {
+					cut--
+				}
+				text = text[:cut] + "\n\n…[truncated]"
 			}
 			return harness.Say(fmt.Sprintf("Source: %s\n\n%s", target, text)).
 				As("read %s", target), nil
@@ -117,7 +142,8 @@ func resolve(raw string) (string, error) {
 
 	var u *url.URL
 	var err error
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		u, err = url.Parse(raw)
 	} else {
 		if !strings.HasPrefix(raw, "/") {
@@ -126,10 +152,13 @@ func resolve(raw string) (string, error) {
 		u, err = url.Parse("https://" + host + raw)
 	}
 	if err != nil {
-		return "", fmt.Errorf("%q is not a usable path: %v", raw, err)
+		return "", fmt.Errorf("%q is not a usable path: %w", raw, err)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("docs_read does not accept credentials in URLs")
 	}
 
-	if u.Hostname() != host && u.Hostname() != "www."+host {
+	if !allowedHost(u.Hostname()) {
 		return "", fmt.Errorf(
 			"docs_read only reads %s, not %s. Use web_read for third-party documentation.",
 			host, u.Hostname())

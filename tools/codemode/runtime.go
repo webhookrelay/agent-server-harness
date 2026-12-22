@@ -9,17 +9,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 
 	harness "github.com/webhookrelay/agent-server-harness"
 )
 
+const maxLogBytes = 64 << 10
+
 // logCapture collects console output; it is the program's channel back to the
-// model besides the return value.
+// model besides the return value. Bounded so a JS loop calling console.log
+// cannot exhaust host memory.
 type logCapture struct {
-	mu    sync.Mutex
-	lines []string
+	mu        sync.Mutex
+	lines     []string
+	bytes     int
+	truncated bool
 }
 
 func (l *logCapture) add(prefix string, args []goja.Value) {
@@ -27,15 +33,33 @@ func (l *logCapture) add(prefix string, args []goja.Value) {
 	for _, a := range args {
 		parts = append(parts, renderValue(a.Export()))
 	}
+	line := prefix + strings.Join(parts, " ")
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.lines = append(l.lines, prefix+strings.Join(parts, " "))
+	if l.truncated {
+		return
+	}
+	if l.bytes+len(line) > maxLogBytes {
+		remaining := maxLogBytes - l.bytes
+		if remaining > 0 {
+			l.lines = append(l.lines, clipUTF8(line, remaining))
+			l.bytes = maxLogBytes
+		}
+		l.truncated = true
+		return
+	}
+	l.lines = append(l.lines, line)
+	l.bytes += len(line) + 1
 }
 
 func (l *logCapture) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return strings.Join(l.lines, "\n")
+	out := strings.Join(l.lines, "\n")
+	if l.truncated {
+		out += "\n[console output truncated]"
+	}
+	return out
 }
 
 // awaitPattern catches the single most common program mistake before it
@@ -43,18 +67,24 @@ func (l *logCapture) String() string {
 // drives no event loop, so an async continuation may never run and a Promise
 // never usefully settles — top-level await (what model code amounts to inside
 // the wrapper) is a plain SyntaxError besides. The fastest correction is a
-// message naming exactly that. String literals are stripped first so prose
-// mentioning the word is not flagged.
+// message naming exactly that. String literals and comments are stripped first
+// so prose mentioning the word is not flagged.
 var (
-	awaitPattern   = regexp.MustCompile(`(^|[^\w])(await|async)\s`)
-	stringLiterals = regexp.MustCompile("'(?:[^'\\\\]|\\\\.)*'|\"(?:[^\"\\\\]|\\\\.)*\"|`(?:[^`\\\\]|\\\\.)*`")
+	awaitPattern       = regexp.MustCompile(`(^|[^\w])(await|async)\s`)
+	stringsAndComments = regexp.MustCompile(`'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|` + "`(?:[^`\\\\]|\\\\.)*`" + `|//[^\n]*|/\*[\s\S]*?\*/`)
 )
+
+type refusalError struct {
+	output harness.Output
+}
+
+func (e *refusalError) Error() string { return e.output.Body }
 
 // run executes one program. Every result — success, program error, budget
 // exhaustion — comes back as an Output the model reads: a broken program is
 // the model's to fix, not a reason to end the turn.
 func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, code string) (out harness.Output) {
-	if awaitPattern.MatchString(stringLiterals.ReplaceAllString(code, `""`)) {
+	if awaitPattern.MatchString(stringsAndComments.ReplaceAllString(code, ` `)) {
 		return harness.Problem(
 			"This runtime is synchronous: remove every `await` and `async` — a " +
 				"tools.* call returns its result directly. Rewrite the program " +
@@ -122,6 +152,9 @@ func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, 
 			}
 
 			result := kit.Run(ctx, harness.Call{Tool: name, Args: args, Grant: grant})
+			if result.Refused {
+				panic(vm.NewGoError(&refusalError{output: result}))
+			}
 			if result.Failed {
 				// A thrown error is what makes try/catch in the program work;
 				// the body carries the same guidance a direct call would get.
@@ -149,10 +182,24 @@ func (g *Group) run(ctx context.Context, kit *harness.Kit, grant harness.Grant, 
 
 	body := renderResult(value, logs)
 	if len(body) > g.opts.MaxResultBytes {
-		body = body[:g.opts.MaxResultBytes] +
+		body = clipUTF8(body, g.opts.MaxResultBytes) +
 			"\n\n[Result clipped. Return a smaller value: summarize in the program, do not dump.]"
 	}
 	return harness.Say(body).As("program ran: %d tool calls", calls)
+}
+
+func clipUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func decodeToolResult(body string) (any, bool) {
@@ -170,6 +217,16 @@ func decodeToolResult(body string) (any, bool) {
 
 // programProblem turns an execution failure into something the model can fix.
 func programProblem(err error, logs *logCapture, calls int) harness.Output {
+	// An uncaught refusal from an inner kit.Run preserves Refused and Missing
+	// so the outer Session still emits EventRefused with the exact shortfall.
+	var refErr *refusalError
+	if errors.As(err, &refErr) {
+		out := refErr.output
+		if captured := logs.String(); captured != "" {
+			out.Body += "\n\nLogs before the refusal:\n" + captured
+		}
+		return out
+	}
 	var interrupted *goja.InterruptedError
 	message := err.Error()
 	if errors.As(err, &interrupted) {

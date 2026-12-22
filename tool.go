@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 )
 
 // Tool is one named operation the agent can perform.
@@ -89,9 +90,24 @@ func (o Output) summary() string {
 	}
 	const limit = 180
 	if len(o.Body) > limit {
-		return o.Body[:limit] + "…"
+		return clipUTF8(o.Body, limit) + "…"
 	}
 	return o.Body
+}
+
+// clipUTF8 slices s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func clipUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // Decode unmarshals tool arguments. Absent arguments yield the zero value,

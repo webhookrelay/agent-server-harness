@@ -9,21 +9,25 @@
 // This is capability injection, not sandboxing: the security model of the
 // harness holds only because the agent's reach is whatever Fs the host chose.
 // Handing these tools a bare afero.NewOsFs() is handing the agent the
-// process's entire filesystem, which the repo's own rules forbid — wrap it in
-// NewBasePathFs (and NewReadOnlyFs when the agent should only look) or use a
-// MemMapFs. The tools themselves never import os and never see an absolute
-// path: every path is cleaned and rooted before it touches the Fs.
+// process's entire filesystem, which the repo's own rules forbid. Note that
+// afero.NewBasePathFs does not prevent symlink traversal out of a real host
+// directory; if backing with real disk that may contain symlinks, jail it via
+// Go's os.Root or use a MemMapFs. The tools themselves never import os and
+// never see an absolute path: every path is cleaned and rooted before it
+// touches the Fs.
 package fs
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	iofs "io/fs"
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/afero"
 
@@ -40,6 +44,12 @@ const Domain harness.Domain = "files"
 type Options struct {
 	// MaxFileBytes caps one written file. Zero means 256 KiB.
 	MaxFileBytes int
+	// MaxFiles caps the total number of files stored in the filesystem.
+	// Zero means 256.
+	MaxFiles int
+	// MaxTotalBytes caps total bytes across all files in the filesystem so a
+	// looping agent cannot exhaust host RAM or disk. Zero means 4 MiB.
+	MaxTotalBytes int64
 	// MaxReadBytes caps what one read returns to the model; larger files are
 	// clipped with a note, because a 10 MB file in the context window helps
 	// nobody. Zero means 64 KiB.
@@ -51,6 +61,12 @@ type Options struct {
 func (o Options) withDefaults() Options {
 	if o.MaxFileBytes <= 0 {
 		o.MaxFileBytes = 256 << 10
+	}
+	if o.MaxFiles <= 0 {
+		o.MaxFiles = 256
+	}
+	if o.MaxTotalBytes <= 0 {
+		o.MaxTotalBytes = 4 << 20
 	}
 	if o.MaxReadBytes <= 0 {
 		o.MaxReadBytes = 64 << 10
@@ -80,11 +96,19 @@ func Tools(vfs afero.Fs, opts Options) []harness.Tool {
 func cleanPath(raw string) (string, error) {
 	raw = strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
 	for _, seg := range strings.Split(raw, "/") {
-		if seg == ".." {
+		if strings.TrimSpace(seg) == ".." {
 			return "", fmt.Errorf("path %q escapes the workspace; use a path inside it", raw)
 		}
 	}
 	p := path.Clean("/" + raw)
+	for {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(p, "/"))
+		next := path.Clean("/" + trimmed)
+		if next == p {
+			break
+		}
+		p = next
+	}
 	if p == "/" {
 		return "", fmt.Errorf("a file path is required")
 	}
@@ -119,26 +143,26 @@ func listFiles(vfs afero.Fs, opts Options) harness.Tool {
 				Bytes int64  `json:"bytes"`
 			}
 			var entries []entry
-			clipped := false
 			err = afero.Walk(vfs, ".", func(p string, info iofs.FileInfo, err error) error {
 				if err != nil || info == nil || info.IsDir() {
-					return nil //nolint:nilerr // an unreadable entry is skipped, not fatal
+					return nil
 				}
 				p = strings.TrimPrefix(path.Clean("/"+p), "/")
 				if prefix != "" && p != prefix && !strings.HasPrefix(p, prefix+"/") {
 					return nil
 				}
-				if len(entries) >= opts.MaxEntries {
-					clipped = true
-					return io.EOF
-				}
 				entries = append(entries, entry{Path: p, Bytes: info.Size()})
 				return nil
 			})
-			if err != nil && err != io.EOF {
+			if err != nil && !errors.Is(err, io.EOF) {
 				return harness.Problem("could not list: %v", err), nil
 			}
 			sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+			clipped := false
+			if len(entries) > opts.MaxEntries {
+				entries = entries[:opts.MaxEntries]
+				clipped = true
+			}
 			if len(entries) == 0 {
 				return harness.Say("The workspace filesystem is empty under that prefix.").
 					As("0 files"), nil
@@ -218,6 +242,21 @@ func writeFile(vfs afero.Fs, opts Options) harness.Tool {
 					"That is %d bytes and the per-file limit is %d. Split it up.",
 					len(a.Content), opts.MaxFileBytes), nil
 			}
+			count, totalBytes, replacing, prevSize, err := fsUsage(vfs, p)
+			if err != nil {
+				return harness.Problem("could not check filesystem quota: %v", err), nil
+			}
+			if !replacing && count >= opts.MaxFiles {
+				return harness.Problem(
+					"The workspace filesystem already has %d files (limit %d). Delete unused files first.",
+					count, opts.MaxFiles), nil
+			}
+			newTotal := totalBytes - prevSize + int64(len(a.Content))
+			if newTotal > opts.MaxTotalBytes {
+				return harness.Problem(
+					"Writing %d bytes would bring total usage to %d bytes (limit %d). Delete unused files or write less.",
+					len(a.Content), newTotal, opts.MaxTotalBytes), nil
+			}
 			if dir := path.Dir(p); dir != "." {
 				if err := vfs.MkdirAll(dir, 0o755); err != nil {
 					return harness.Problem("could not create %s: %v", dir, err), nil
@@ -269,9 +308,30 @@ func deleteFile(vfs afero.Fs) harness.Tool {
 	}
 }
 
+func fsUsage(vfs afero.Fs, target string) (count int, total int64, replacing bool, prevSize int64, err error) {
+	err = afero.Walk(vfs, ".", func(p string, info iofs.FileInfo, walkErr error) error {
+		if walkErr != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		cleaned := strings.TrimPrefix(path.Clean("/"+p), "/")
+		count++
+		total += info.Size()
+		if cleaned == target {
+			replacing = true
+			prevSize = info.Size()
+		}
+		return nil
+	})
+	return count, total, replacing, prevSize, err
+}
+
 func clip(b []byte, n int) []byte {
 	if len(b) <= n {
 		return b
 	}
-	return b[:n]
+	cut := n
+	for cut > 0 && !utf8.Valid(b[:cut]) {
+		cut--
+	}
+	return b[:cut]
 }

@@ -67,11 +67,17 @@ func splitUTF8(text string, maxBytes int) []string {
 	if text == "" {
 		return []string{""}
 	}
+	if maxBytes < utf8.UTFMax {
+		maxBytes = utf8.UTFMax
+	}
 	var out []string
 	for len(text) > maxBytes {
 		cut := maxBytes
 		for cut > 0 && !utf8.ValidString(text[:cut]) {
 			cut--
+		}
+		if cut == 0 {
+			_, cut = utf8.DecodeRuneInString(text)
 		}
 		out = append(out, text[:cut])
 		text = text[cut:]
