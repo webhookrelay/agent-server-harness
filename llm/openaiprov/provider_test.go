@@ -316,4 +316,16 @@ func TestTruncatedAndFilteredToolCallsPreserveStopReason(t *testing.T) {
 	if resp.StopReason != llm.StopRefusal {
 		t.Fatalf("filtered turn with tool calls mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
 	}
+
+	emptyFiltered := `{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{}}`
+	p = serve(t, 200, emptyFiltered, nil)
+	resp, err = p.Infer(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("empty content_filter must surface StopRefusal, not error: %v", err)
+	}
+	if resp.StopReason != llm.StopRefusal {
+		t.Fatalf("empty filtered turn mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
+	}
 }

@@ -313,7 +313,7 @@ func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, e
 		},
 	}
 
-	if msg.Text == "" && len(msg.ToolCalls) == 0 {
+	if msg.Text == "" && len(msg.ToolCalls) == 0 && out.StopReason != llm.StopRefusal {
 		return out, llm.ErrNoContent
 	}
 	return out, nil

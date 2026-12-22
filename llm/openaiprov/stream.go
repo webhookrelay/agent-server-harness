@@ -215,7 +215,7 @@ func (p *Provider) consumeStream(body io.Reader, onDelta func(string), started t
 		Usage:      usage,
 		Timing:     llm.Timing{TTFT: ttft, HasTTFT: hasTTFT},
 	}
-	if msg.Text == "" && len(msg.ToolCalls) == 0 {
+	if msg.Text == "" && len(msg.ToolCalls) == 0 && out.StopReason != llm.StopRefusal {
 		return out, llm.ErrNoContent
 	}
 	return out, nil

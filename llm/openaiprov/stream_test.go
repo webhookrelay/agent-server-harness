@@ -159,6 +159,17 @@ func TestStreamTruncatedToolCallReportsStopMaxTokens(t *testing.T) {
 	if resp.StopReason != llm.StopMaxTokens {
 		t.Fatalf("truncated streamed tool call mapped to %s, want %s", resp.StopReason, llm.StopMaxTokens)
 	}
+
+	p = sseServer(t, `{"choices":[{"delta":{},"finish_reason":"content_filter"}]}`)
+	resp, err = p.InferStream(context.Background(), llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("empty streamed content_filter must surface StopRefusal, not error: %v", err)
+	}
+	if resp.StopReason != llm.StopRefusal {
+		t.Fatalf("empty streamed filtered turn mapped to %s, want %s", resp.StopReason, llm.StopRefusal)
+	}
 }
 
 func FuzzConsumeStream(f *testing.F) {
