@@ -252,7 +252,7 @@ func chatBanner(a *host, conv *whragent.Conversation) []string {
 	default:
 		lines = append(lines, fmt.Sprintf("%s · %s", conv.ID, a.options.db))
 	}
-	if entries := a.Workspace().List(); len(entries) > 0 {
+	if entries := conv.Workspace.List(); len(entries) > 0 {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
 			names = append(names, e.Path)

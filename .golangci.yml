@@ -17,8 +17,22 @@ linters-settings:
     rules:
       root-no-tools-or-workspace:
         files:
-          - "**/agent-server-harness/*.go"
-          - "!**/agent-server-harness/*_test.go"
+          - "!**/cmd/**"
+          - "!**/evalkit/**"
+          - "!**/evals/**"
+          - "!**/examples/**"
+          - "!**/harnesstest/**"
+          - "!**/llm/**"
+          - "!**/memory/**"
+          - "!**/observe/**"
+          - "!**/playbooks/**"
+          - "!**/sessionreview/**"
+          - "!**/sessionstore/**"
+          - "!**/specialists/**"
+          - "!**/subagents/**"
+          - "!**/tools/**"
+          - "!**/workspace/**"
+          - "!**/*_test.go"
         deny:
           - pkg: "github.com/webhookrelay/agent-server-harness/tools"
             desc: "Invariant 1: root harness must never import tools/*"

@@ -325,7 +325,7 @@ func (a *Agent) assembleKit(notes *workspace.Workspace, extraGuards ...harness.G
 	}
 
 	spill := workspace.NewOutputSpill(notes)
-	guards := []harness.Guard{
+	baseGuards := []harness.Guard{
 		harness.LimitDuration(a.toolTimeout),
 		// An oversized result is spilled to the workspace rather than truncated,
 		// so the agent can still page through what it fetched.
@@ -337,12 +337,11 @@ func (a *Agent) assembleKit(notes *workspace.Workspace, extraGuards ...harness.G
 				"ms", t.Duration.Milliseconds(), "result", t.Summary)
 		}),
 	}
-	guards = append(guards, extraGuards...)
-	baseKit = baseKit.Guarded(guards...)
+	baseKit = baseKit.Guarded(baseGuards...)
 
 	// Research sub-agents run against the base kit — the one without the
-	// delegation tool — so a child cannot delegate again, and against a ceiling
-	// that permits nothing but reading.
+	// delegation tool or parent sessionstore guard — so a child cannot delegate
+	// again and its tool calls do not inflate the parent session's analytics.
 	children, err := subagents.New(subagents.Config{
 		Provider: a.provider,
 		Kit:      baseKit,
@@ -368,7 +367,8 @@ func (a *Agent) assembleKit(notes *workspace.Workspace, extraGuards ...harness.G
 	if err != nil {
 		return nil, fmt.Errorf("whragent: assembling the parent kit: %w", err)
 	}
-	kit = kit.Guarded(guards...)
+	parentGuards := append(append([]harness.Guard{}, baseGuards...), extraGuards...)
+	kit = kit.Guarded(parentGuards...)
 
 	if code != nil {
 		// Bind the finished, guarded kit (including any session-scoped store
@@ -419,8 +419,9 @@ func (a *Agent) Prompt() string { return a.prompt }
 // Playbooks are the runtime guides in the prompt.
 func (a *Agent) Playbooks() *playbooks.Set { return a.guides }
 
-// Workspace is the agent's in-memory scratch space. A host seeds it before the
-// conversation and reads what the agent wrote afterwards.
+// Workspace is the agent's seed template workspace. A host seeds files here
+// before calling Start; each Conversation receives an isolated clone on
+// Conversation.Workspace where runtime writes and spilled outputs land.
 func (a *Agent) Workspace() *workspace.Workspace { return a.notes }
 
 // Knowledge is the documentation catalog, shareable across agents.

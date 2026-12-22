@@ -20,5 +20,13 @@ test:
 test-fast:
 	go test -count=1 ./...
 
+FUZZTIME ?= 5s
+
 fuzz:
-	go test -run=^$$ -fuzz=Fuzz -fuzztime=5s . ./workspace ./tools/fs ./tools/web ./llm/openaiprov ./sessionstore
+	go test -run=^$$ -fuzz=^FuzzParseScope$$ -fuzztime=$(FUZZTIME) .
+	go test -run=^$$ -fuzz=^FuzzRestrictWildcard$$ -fuzztime=$(FUZZTIME) .
+	go test -run=^$$ -fuzz=^FuzzClean$$ -fuzztime=$(FUZZTIME) ./workspace
+	go test -run=^$$ -fuzz=^FuzzCleanPath$$ -fuzztime=$(FUZZTIME) ./tools/fs
+	go test -run=^$$ -fuzz=^FuzzValidateURL$$ -fuzztime=$(FUZZTIME) ./tools/web
+	go test -run=^$$ -fuzz=^FuzzConsumeStream$$ -fuzztime=$(FUZZTIME) ./llm/openaiprov
+	go test -run=^$$ -fuzz=^FuzzRepairHistory$$ -fuzztime=$(FUZZTIME) ./sessionstore
