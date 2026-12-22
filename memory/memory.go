@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -116,7 +117,7 @@ func (s *Store) rememberTool(owner string) harness.Tool {
 			if err == nil {
 				return remembered(existing).Plus("This exact memory already existed; it was not duplicated."), nil
 			}
-			if err != gorm.ErrRecordNotFound {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return harness.Problem("Could not check existing memory: %v", err), nil
 			}
 			var count int64

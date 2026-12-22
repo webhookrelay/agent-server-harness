@@ -199,6 +199,7 @@ func (env) Start(seed *yaml.Node) (evalkit.Trial, error) {
 	api, err := webhookrelay.NewWithAPIKey(evalAPIKey,
 		webhookrelay.WithAPIEndpointURL(fake.URL()),
 		webhookrelay.WithHTTPClient(&http.Client{Timeout: 10 * time.Second}),
+		webhookrelay.WithRateLimit(1000, 1000),
 	)
 	if err != nil {
 		fake.Close()

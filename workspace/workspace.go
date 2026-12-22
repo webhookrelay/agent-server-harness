@@ -175,7 +175,9 @@ func (w *Workspace) Read(p string) (Entry, error) {
 	return entry, nil
 }
 
-// Remove deletes an entry. Removing something absent is not an error, so a
+// Remove deletes an agent- or tool-written entry. Host-seeded entries are
+// read-only (ErrProtected) so the agent cannot delete a captured payload and
+// replace it with a guess. Removing something absent is not an error, so a
 // retry after a partial failure behaves.
 func (w *Workspace) Remove(p string) error {
 	key, err := Clean(p)
@@ -185,6 +187,9 @@ func (w *Workspace) Remove(p string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if entry, ok := w.entries[key]; ok {
+		if entry.Origin == FromHost {
+			return fmt.Errorf("%w: %s was provided by the user", ErrProtected, key)
+		}
 		w.total -= len(entry.Content)
 		delete(w.entries, key)
 	}
@@ -225,11 +230,19 @@ func Clean(p string) (string, error) {
 	if strings.ContainsRune(trimmed, 0) {
 		return "", fmt.Errorf("%w: path contains a null byte", ErrBadPath)
 	}
-	if strings.HasPrefix(trimmed, "/") {
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(normalized, "/") {
 		return "", fmt.Errorf("%w: %s — paths are relative to the workspace", ErrBadPath, p)
 	}
-	cleaned := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	cleaned := path.Clean(normalized)
+	for {
+		next := path.Clean(strings.TrimSpace(cleaned))
+		if next == cleaned {
+			break
+		}
+		cleaned = next
+	}
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return "", fmt.Errorf("%w: %s", ErrBadPath, p)
 	}
 	if len(cleaned) > 255 {

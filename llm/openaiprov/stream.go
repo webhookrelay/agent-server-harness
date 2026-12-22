@@ -56,6 +56,9 @@ func (p *Provider) InferStream(ctx context.Context, req llm.Request, onDelta fun
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
 	}
+	if err := validateRequestAttachments(req.Messages); err != nil {
+		return nil, err
+	}
 
 	wreq := wireRequest{
 		Model:               p.model,
@@ -216,11 +219,4 @@ func (p *Provider) consumeStream(body io.Reader, onDelta func(string), started t
 		return out, llm.ErrNoContent
 	}
 	return out, nil
-}
-
-func clipStrN(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -248,14 +246,6 @@ func steerHandler(active *sessionRegistry) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}
-}
-
-func newPublicSessionID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw[:]), nil
 }
 
 // toolsHandler publishes what the agent can do, so a UI can render its

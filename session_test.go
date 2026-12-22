@@ -503,13 +503,13 @@ func TestSessionAdvertisesOnlyPermittedTools(t *testing.T) {
 
 func TestNewSessionRequiresCollaborators(t *testing.T) {
 	ctx := context.Background()
-	if _, err := NewSession(ctx, Setup{Kit: mustKit(t), Prompt: "x"}, Budget{}); err != ErrNoProvider {
+	if _, err := NewSession(ctx, Setup{Kit: mustKit(t), Prompt: "x"}, Budget{}); !errors.Is(err, ErrNoProvider) {
 		t.Errorf("expected ErrNoProvider, got %v", err)
 	}
-	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Prompt: "x"}, Budget{}); err != ErrNoKit {
+	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Prompt: "x"}, Budget{}); !errors.Is(err, ErrNoKit) {
 		t.Errorf("expected ErrNoKit, got %v", err)
 	}
-	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Kit: mustKit(t)}, Budget{}); err != ErrNoPrompt {
+	if _, err := NewSession(ctx, Setup{Provider: &fakeProvider{}, Kit: mustKit(t)}, Budget{}); !errors.Is(err, ErrNoPrompt) {
 		t.Errorf("expected ErrNoPrompt, got %v", err)
 	}
 }

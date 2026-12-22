@@ -133,19 +133,28 @@ type Config struct {
 }
 
 // Agent is an assembled Webhook Relay agent. It is safe to start many
-// conversations from one Agent; each gets its own Session.
+// conversations from one Agent; each gets its own Session and isolated
+// workspace.
 type Agent struct {
-	provider  llm.Provider
-	kit       *harness.Kit
-	grant     harness.Grant
-	prompt    string
-	notes     *workspace.Workspace
-	guides    *playbooks.Set
-	knowledge *knowledgetools.Catalog
-	logger    *slog.Logger
-	budget    harness.Budget
-	compact   *harness.CompactPolicy
-	store     *sessionstore.Store
+	api         *webhookrelay.API
+	provider    llm.Provider
+	kit         *harness.Kit
+	grant       harness.Grant
+	prompt      string
+	notes       *workspace.Workspace
+	guides      *playbooks.Set
+	knowledge   *knowledgetools.Catalog
+	identity    string
+	exaAPIKey   string
+	destructive bool
+	connections bool
+	codeMode    bool
+	toolTimeout time.Duration
+	childBudget harness.Budget
+	logger      *slog.Logger
+	budget      harness.Budget
+	compact     *harness.CompactPolicy
+	store       *sessionstore.Store
 }
 
 // New assembles the agent. The order below is the order an embedding backend
@@ -160,16 +169,30 @@ func New(cfg Config) (*Agent, error) {
 	}
 
 	grant := cfg.Grant
-	if grant.Empty() {
+	// Only an omitted zero-value Grant{} defaults to Assistant; an explicit
+	// harness.Locked (or named empty grant) stays locked and fails closed.
+	if grant.Empty() && grant.Label() == "unnamed" {
 		grant = harness.Assistant
 	}
-	if cfg.Connections {
-		grant = grant.Plus(harness.Need(relay.DomainConnections, harness.See|harness.Change))
-		if cfg.Destructive {
-			grant = grant.Plus(harness.Need(relay.DomainConnections, harness.Drop))
+	if cfg.Connections && !grant.Empty() {
+		// Mirror the session grant's authority level into the connections
+		// domain so opting in never escalates a read-only Advisor into a
+		// writer or an Assistant into a deleter.
+		var mask harness.Access
+		if grant.Permits(harness.Need(harness.DomainRouting, harness.See)) {
+			mask |= harness.See
+		}
+		if grant.Permits(harness.Need(harness.DomainRouting, harness.Change)) {
+			mask |= harness.Change
+		}
+		if cfg.Destructive && grant.Permits(harness.Need(harness.DomainRouting, harness.Drop)) {
+			mask |= harness.Drop
+		}
+		if mask != 0 {
+			grant = grant.Plus(harness.Need(relay.DomainConnections, mask))
 		}
 	}
-	if cfg.CodeMode {
+	if cfg.CodeMode && !grant.Empty() {
 		// The presets predate the code domain and do not mention it, so a kit
 		// carrying code_execute under an unwidened grant would register the
 		// tool and never show it (invariant 4). Opting in is the host saying
@@ -207,45 +230,10 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 
-	groups := [][]harness.Tool{
-		relay.Tools(cfg.API, relay.Options{
-			Destructive: cfg.Destructive, Connections: cfg.Connections,
-		}),
-		docs.Tools(docs.Options{}),
-		knowledge.Tools(),
-		webtools.Tools(webtools.Options{ExaAPIKey: cfg.ExaAPIKey}),
-		workspace.Tools(notes),
-		guides.Tools(),
-	}
-	var code *codemode.Group
-	if cfg.CodeMode {
-		code = codemode.New(codemode.Options{})
-		groups = append(groups, code.Tools())
-	}
-	baseKit, err := harness.NewKit(groups...)
-	if err != nil {
-		return nil, fmt.Errorf("whragent: assembling the base kit: %w", err)
-	}
-
 	toolTimeout := cfg.ToolTimeout
 	if toolTimeout <= 0 {
 		toolTimeout = 2 * time.Minute
 	}
-	spill := workspace.NewOutputSpill(notes)
-	guards := []harness.Guard{
-		harness.LimitDuration(toolTimeout),
-		// An oversized result is spilled to the workspace rather than truncated,
-		// so the agent can still page through what it fetched.
-		harness.LimitOutput(48<<10, spill.Save),
-		harness.Record(func(_ context.Context, t harness.Trace) {
-			logger.Info("tool call",
-				"tool", t.Tool, "needs", t.Needs.String(), "grant", t.Grant,
-				"refused", t.Refused, "failed", t.Failed,
-				"ms", t.Duration.Milliseconds(), "result", t.Summary)
-		}),
-	}
-	baseKit = baseKit.Guarded(guards...)
-
 	var compact *harness.CompactPolicy
 	if cfg.ContextTokens > 0 {
 		compact = &harness.CompactPolicy{ContextTokens: cfg.ContextTokens}
@@ -276,22 +264,101 @@ func New(cfg Config) (*Agent, error) {
 		childBudget.TurnTimeout = toolTimeout
 	}
 
+	agent := &Agent{
+		api:      cfg.API,
+		provider: cfg.Provider,
+		grant:    grant,
+		prompt: harness.BuildPrompt(harness.Brief{
+			FunctionGuide: guidance.FunctionGuide,
+			Grant:         grant,
+			Playbooks:     guides.Refs(),
+			Workspace:     true,
+			Identity:      identity,
+			Extra:         extra,
+		}),
+		notes:       notes,
+		guides:      guides,
+		knowledge:   knowledge,
+		identity:    identity,
+		exaAPIKey:   cfg.ExaAPIKey,
+		destructive: cfg.Destructive,
+		connections: cfg.Connections,
+		codeMode:    cfg.CodeMode,
+		toolTimeout: toolTimeout,
+		childBudget: childBudget,
+		logger:      logger,
+		budget:      budget,
+		compact:     compact,
+		store:       cfg.Store,
+	}
+
+	kit, err := agent.assembleKit(notes)
+	if err != nil {
+		return nil, err
+	}
+	agent.kit = kit
+	return agent, nil
+}
+
+// assembleKit builds a complete guarded kit bound to one workspace and optional
+// per-session guards (such as sessionstore analytics). Because code mode binds
+// the final guarded kit, in-program calls see the exact same guard chain.
+func (a *Agent) assembleKit(notes *workspace.Workspace, extraGuards ...harness.Guard) (*harness.Kit, error) {
+	groups := [][]harness.Tool{
+		relay.Tools(a.api, relay.Options{
+			Destructive: a.destructive, Connections: a.connections,
+		}),
+		docs.Tools(docs.Options{}),
+		a.knowledge.Tools(),
+		webtools.Tools(webtools.Options{ExaAPIKey: a.exaAPIKey}),
+		workspace.Tools(notes),
+		a.guides.Tools(),
+	}
+	var code *codemode.Group
+	if a.codeMode {
+		code = codemode.New(codemode.Options{})
+		groups = append(groups, code.Tools())
+	}
+	baseKit, err := harness.NewKit(groups...)
+	if err != nil {
+		return nil, fmt.Errorf("whragent: assembling the base kit: %w", err)
+	}
+
+	spill := workspace.NewOutputSpill(notes)
+	guards := []harness.Guard{
+		harness.LimitDuration(a.toolTimeout),
+		// An oversized result is spilled to the workspace rather than truncated,
+		// so the agent can still page through what it fetched.
+		harness.LimitOutput(48<<10, spill.Save),
+		harness.Record(func(_ context.Context, t harness.Trace) {
+			a.logger.Info("tool call",
+				"tool", t.Tool, "needs", t.Needs.String(), "grant", t.Grant,
+				"refused", t.Refused, "failed", t.Failed,
+				"ms", t.Duration.Milliseconds(), "result", t.Summary)
+		}),
+	}
+	guards = append(guards, extraGuards...)
+	baseKit = baseKit.Guarded(guards...)
+
 	// Research sub-agents run against the base kit — the one without the
 	// delegation tool — so a child cannot delegate again, and against a ceiling
 	// that permits nothing but reading.
 	children, err := subagents.New(subagents.Config{
-		Provider: cfg.Provider,
+		Provider: a.provider,
 		Kit:      baseKit,
 		Ceiling:  subagents.DefaultResearchGrant,
 		Prompt: func(childGrant harness.Grant) string {
-			return harness.BuildPrompt(harness.Brief{FunctionGuide: guidance.FunctionGuide,
-				Grant: childGrant, Playbooks: guides.Refs(), Identity: identity,
-				Extra: subagents.ChildPrompt,
+			return harness.BuildPrompt(harness.Brief{
+				FunctionGuide: guidance.FunctionGuide,
+				Grant:         childGrant,
+				Playbooks:     a.guides.Refs(),
+				Identity:      a.identity,
+				Extra:         subagents.ChildPrompt,
 			})
 		},
-		Budget:  childBudget,
-		Logger:  logger,
-		Compact: compact,
+		Budget:  a.childBudget,
+		Logger:  a.logger,
+		Compact: a.compact,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("whragent: assembling sub-agents: %w", err)
@@ -304,31 +371,37 @@ func New(cfg Config) (*Agent, error) {
 	kit = kit.Guarded(guards...)
 
 	if code != nil {
-		// Bind the finished, guarded kit. Binding the pre-guard one would let a
-		// program skip the chain — the timeout, the output limit and the audit
-		// record — while still passing the grant check inside Kit.Run.
+		// Bind the finished, guarded kit (including any session-scoped store
+		// guard) so in-program calls pass the exact same chain.
 		code.Bind(kit)
 	}
+	return kit, nil
+}
 
-	return &Agent{
-		provider: cfg.Provider,
-		kit:      kit,
-		grant:    grant,
-		prompt: harness.BuildPrompt(harness.Brief{FunctionGuide: guidance.FunctionGuide,
-			Grant:     grant,
-			Playbooks: guides.Refs(),
-			Workspace: true,
-			Identity:  identity,
-			Extra:     extra,
-		}),
-		notes:     notes,
-		guides:    guides,
-		knowledge: knowledge,
-		logger:    logger,
-		budget:    budget,
-		compact:   compact,
-		store:     cfg.Store,
-	}, nil
+// cloneWorkspace copies any seeded or pre-populated entries from the agent's
+// template workspace into a fresh session-scoped workspace so concurrent or
+// sequential conversations never leak scratch files or spilled outputs.
+func cloneWorkspace(src *workspace.Workspace) (*workspace.Workspace, error) {
+	dst := workspace.New(src.Limits())
+	for _, meta := range src.List() {
+		entry, err := src.Read(meta.Path)
+		if err != nil {
+			return nil, err
+		}
+		var writeErr error
+		switch entry.Origin {
+		case workspace.FromHost:
+			writeErr = dst.Seed(entry.Path, entry.Content)
+		case workspace.FromTool:
+			writeErr = dst.StoreToolOutput(entry.Path, entry.Content)
+		default:
+			writeErr = dst.Write(entry.Path, entry.Content)
+		}
+		if writeErr != nil {
+			return nil, writeErr
+		}
+	}
+	return dst, nil
 }
 
 // Model names the provider and model answering, for a header or a log line.
@@ -366,6 +439,8 @@ type Conversation struct {
 	Resumed bool
 	// Restored counts the messages loaded. Zero on a fresh conversation.
 	Restored int
+	// Workspace is this conversation's isolated in-memory workspace.
+	Workspace *workspace.Workspace
 }
 
 // Start opens a conversation. With an empty id a new one is created; with an
@@ -384,9 +459,22 @@ func (a *Agent) Start(ctx context.Context, sessionID string) (*Conversation, err
 		}
 	}
 
+	notes, err := cloneWorkspace(a.notes)
+	if err != nil {
+		return nil, fmt.Errorf("whragent: preparing conversation workspace: %w", err)
+	}
+	var extraGuards []harness.Guard
+	if a.store != nil {
+		extraGuards = append(extraGuards, a.store.Guard(sessionID))
+	}
+	convKit, err := a.assembleKit(notes, extraGuards...)
+	if err != nil {
+		return nil, err
+	}
+
 	setup := harness.Setup{
 		Provider:  a.provider,
-		Kit:       a.kit,
+		Kit:       convKit,
 		Grant:     a.grant,
 		Prompt:    a.prompt,
 		Logger:    a.logger,
@@ -394,7 +482,7 @@ func (a *Agent) Start(ctx context.Context, sessionID string) (*Conversation, err
 		SessionID: sessionID,
 	}
 
-	conv := &Conversation{ID: sessionID}
+	conv := &Conversation{ID: sessionID, Workspace: notes}
 	if a.store != nil {
 		history, found, err := a.store.History(ctx, sessionID)
 		if err != nil {
@@ -408,9 +496,6 @@ func (a *Agent) Start(ctx context.Context, sessionID string) (*Conversation, err
 		setup.OnCheckpoint = a.store.Checkpoint(sessionID)
 		setup.OnInference = recorder.Inference
 		setup.OnTurn = recorder.Hook()
-		// Tool-call analytics are session-scoped, so the guard goes on a copy
-		// of the kit rather than on the one every conversation shares.
-		setup.Kit = a.kit.Guarded(a.store.Guard(sessionID))
 
 		if err := a.store.Describe(ctx, sessionID, a.provider.Name(), a.grant.Label()); err != nil {
 			return nil, fmt.Errorf("whragent: describing session %s: %w", sessionID, err)

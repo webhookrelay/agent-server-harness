@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	harness "github.com/webhookrelay/agent-server-harness"
 )
@@ -121,7 +122,11 @@ func slice(content string, fromLine, count int) (string, string) {
 		note = fmt.Sprintf(" — lines %d-%d of %d", start+1, end, len(lines))
 	}
 	if len(window) > maxReadChars {
-		window = window[:maxReadChars]
+		cut := maxReadChars
+		for cut > 0 && !utf8.ValidString(window[:cut]) {
+			cut--
+		}
+		window = window[:cut]
 		note += " — truncated; read a narrower line range for the rest"
 	}
 	return window, note

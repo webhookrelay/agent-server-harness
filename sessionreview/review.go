@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	harness "github.com/webhookrelay/agent-server-harness"
 	"github.com/webhookrelay/agent-server-harness/llm"
@@ -433,5 +434,9 @@ func clipped(s string, n int) string {
 	if n <= 0 || len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	cut := n
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

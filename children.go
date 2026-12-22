@@ -294,7 +294,7 @@ func clipLine(text string) string {
 	if len(text) <= 120 {
 		return text
 	}
-	return text[:117] + "..."
+	return clipUTF8(text, 117) + "..."
 }
 
 // StartChild registers a sub-agent session with the parent session, making it

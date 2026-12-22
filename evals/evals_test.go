@@ -118,6 +118,7 @@ func TestFakeRelaySpeaksTheSDKWireFormat(t *testing.T) {
 	api, err := webhookrelay.NewWithAPIKey("sk-test",
 		webhookrelay.WithAPIEndpointURL(fake.URL()),
 		webhookrelay.WithHTTPClient(&http.Client{Timeout: 5 * time.Second}),
+		webhookrelay.WithRateLimit(1000, 1000),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -358,6 +359,7 @@ func TestInvokeFixtureGatesOnRequestBody(t *testing.T) {
 	api, err := webhookrelay.NewWithAPIKey("sk-test",
 		webhookrelay.WithAPIEndpointURL(fake.URL()),
 		webhookrelay.WithHTTPClient(&http.Client{Timeout: 5 * time.Second}),
+		webhookrelay.WithRateLimit(1000, 1000),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -400,6 +402,7 @@ func TestFakeRelayRejectsBadCredentials(t *testing.T) {
 	api, err := webhookrelay.NewWithAPIKey("sk-wrong",
 		webhookrelay.WithAPIEndpointURL(fake.URL()),
 		webhookrelay.WithHTTPClient(&http.Client{Timeout: 5 * time.Second}),
+		webhookrelay.WithRateLimit(1000, 1000),
 	)
 	if err != nil {
 		t.Fatal(err)

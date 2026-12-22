@@ -107,6 +107,9 @@ func LoadFS(fsys fs.FS) (*Set, error) {
 			}
 			return nil, err
 		}
+		if _, dup := set.byName[entry.Name]; dup {
+			return nil, fmt.Errorf("playbooks: duplicate playbook name %q", entry.Name)
+		}
 		set.byName[entry.Name] = entry
 		set.ordered = append(set.ordered, entry)
 	}
@@ -122,7 +125,10 @@ func NewSet(list ...*Entry) *Set {
 	set := &Set{byName: make(map[string]*Entry, len(list))}
 	for _, s := range list {
 		set.byName[s.Name] = s
-		set.ordered = append(set.ordered, s)
+	}
+	set.ordered = make([]*Entry, 0, len(set.byName))
+	for _, e := range set.byName {
+		set.ordered = append(set.ordered, e)
 	}
 	sort.Slice(set.ordered, func(i, j int) bool {
 		return set.ordered[i].Name < set.ordered[j].Name

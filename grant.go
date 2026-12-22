@@ -19,6 +19,9 @@ type Grant struct {
 func NewGrant(label string, scopes ...Scope) Grant {
 	g := Grant{label: label, mask: make(map[Domain]Access, len(scopes))}
 	for _, s := range scopes {
+		if s.Domain == "" || s.Access == 0 {
+			continue
+		}
 		g.mask[s.Domain] |= s.Access
 	}
 	return g
@@ -52,6 +55,9 @@ func (g Grant) Plus(scopes ...Scope) Grant {
 		out.mask[d] = a
 	}
 	for _, s := range scopes {
+		if s.Domain == "" || s.Access == 0 {
+			continue
+		}
 		out.mask[s.Domain] |= s.Access
 	}
 	return out

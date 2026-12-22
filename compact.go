@@ -48,7 +48,11 @@ func (p *CompactPolicy) keepRecent() int {
 
 // threshold is the context estimate at which compaction fires.
 func (p *CompactPolicy) threshold(maxOutput int) int {
-	return p.ContextTokens - p.reserve() - maxOutput
+	t := p.ContextTokens - p.reserve() - maxOutput
+	if t <= 0 {
+		return max(1, p.ContextTokens-p.reserve())
+	}
+	return t
 }
 
 // contextEstimate reads the current context size out of the last usage
@@ -67,7 +71,8 @@ func estimateTokens(m llm.Message) int {
 	for _, r := range m.ToolResults {
 		n += len(r.Content)
 	}
-	return n/4 + 4
+	// Each image attachment costs roughly 1.5k tokens at full size.
+	return n/4 + 4 + len(m.Attachments)*1500
 }
 
 const compactionSystem = `You are summarizing your own working session so you can continue it
@@ -127,11 +132,19 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 	}
 
 	s.log.Info("compacting", "messages", tailStart, "kept", len(s.history)-tailStart)
+	maxTranscriptBytes := 128 << 10
+	if policy.ContextTokens > 0 {
+		// Keep the summarization request comfortably under the model's context
+		// window so compacting after ContextOverflow does not overflow again.
+		if bounded := (policy.ContextTokens - policy.reserve()) * 2; bounded > 4096 && bounded < maxTranscriptBytes {
+			maxTranscriptBytes = bounded
+		}
+	}
 	resp, err := s.infer(ctx, llm.Request{
 		System: compactionSystem,
 		Messages: []llm.Message{{
 			Role: llm.RoleUser,
-			Text: "Transcript to summarize:\n\n" + renderTranscript(s.history[:tailStart]),
+			Text: "Transcript to summarize:\n\n" + renderTranscript(s.history[:tailStart], maxTranscriptBytes),
 		}},
 		MaxTokens: 4096,
 	}, totals)
@@ -175,7 +188,7 @@ func (s *Session) compact(ctx context.Context, totals *UsageTotals) error {
 		Summary: fmt.Sprintf("compacted %d messages into a summary", tailStart),
 	})
 	if err := s.checkpoint(s.history); err != nil {
-		return fmt.Errorf("%w: %v", errCheckpoint, err)
+		return fmt.Errorf("%w: %w", errCheckpoint, err)
 	}
 	return nil
 }
@@ -213,8 +226,9 @@ func (s *Session) tailStart(keepRecent int) int {
 }
 
 // renderTranscript flattens history for the summarizer. Tool outputs are the
-// bulk of a long session and the least dense; they get clipped hardest.
-func renderTranscript(history []llm.Message) string {
+// bulk of a long session and the least dense; they get clipped hardest, and
+// the overall transcript is capped so summarizing never overflows the window.
+func renderTranscript(history []llm.Message, maxBytes int) string {
 	var b strings.Builder
 	for _, m := range history {
 		switch m.Role {
@@ -233,6 +247,9 @@ func renderTranscript(history []llm.Message) string {
 				fmt.Fprintf(&b, "[Assistant tool call]: %s(%s)\n", c.Name, clipTo(string(c.Input), 500))
 			}
 		}
+		if maxBytes > 0 && b.Len() >= maxBytes {
+			return clipUTF8(b.String(), maxBytes) + "\n…(earlier transcript truncated for summarization)"
+		}
 	}
 	return b.String()
 }
@@ -241,5 +258,5 @@ func clipTo(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…(clipped)"
+	return clipUTF8(s, n) + "…(clipped)"
 }

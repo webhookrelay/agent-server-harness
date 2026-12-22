@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/webhookrelay/agent-server-harness/llm"
 )
@@ -199,16 +200,23 @@ type wireResponse struct {
 	} `json:"error"`
 }
 
+func validateRequestAttachments(messages []llm.Message) error {
+	for i, m := range messages {
+		if err := llm.ValidateAttachments(m.Role, m.Attachments); err != nil {
+			return fmt.Errorf("openaiprov: message %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // Infer runs one turn to completion.
 func (p *Provider) Infer(ctx context.Context, req llm.Request) (*llm.Response, error) {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = p.maxTokens
 	}
-	for i, m := range req.Messages {
-		if err := llm.ValidateAttachments(m.Role, m.Attachments); err != nil {
-			return nil, fmt.Errorf("openaiprov: message %d: %w", i, err)
-		}
+	if err := validateRequestAttachments(req.Messages); err != nil {
+		return nil, err
 	}
 
 	wreq := wireRequest{
@@ -390,8 +398,17 @@ func toWireTools(tools []llm.ToolDef) []wireTool {
 }
 
 func fromFinishReason(reason string, hasToolCalls bool) llm.StopReason {
+	// Truncation and refusal always take precedence over tool_calls: a turn cut
+	// off at max_tokens may carry half-written tool arguments and must never be
+	// promoted to StopToolUse (Invariant 8).
+	switch reason {
+	case "length":
+		return llm.StopMaxTokens
+	case "content_filter":
+		return llm.StopRefusal
+	}
 	// Some servers report "stop" even when the turn carries tool calls; the
-	// calls are what matters, so they win over the label.
+	// calls are what matters once truncation and refusal are ruled out.
 	if hasToolCalls {
 		return llm.StopToolUse
 	}
@@ -400,10 +417,6 @@ func fromFinishReason(reason string, hasToolCalls bool) llm.StopReason {
 		return llm.StopEndTurn
 	case "tool_calls", "function_call":
 		return llm.StopToolUse
-	case "length":
-		return llm.StopMaxTokens
-	case "content_filter":
-		return llm.StopRefusal
 	default:
 		return llm.StopOther
 	}
@@ -452,9 +465,16 @@ func retryAfter(header string) (time.Duration, bool) {
 }
 
 func clip(b []byte, n int) string {
-	s := string(b)
+	return clipStrN(string(b), n)
+}
+
+func clipStrN(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	cut := n
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

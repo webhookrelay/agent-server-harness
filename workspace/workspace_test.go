@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
+	"testing/quick"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -218,4 +222,91 @@ func TestListReportsUsageAndOrigin(t *testing.T) {
 			t.Errorf("listing missing %q: %s", want, out.Body)
 		}
 	}
+}
+
+func TestAgentCannotDeleteHostContent(t *testing.T) {
+	w := New(Limits{})
+	require.NoError(t, w.Seed("payloads/order.json", "real"))
+
+	err := w.Remove("payloads/order.json")
+	require.ErrorIs(t, err, ErrProtected)
+
+	out := call(t, w, "notes_delete", map[string]string{"path": "payloads/order.json"}, harness.Custodian)
+	require.True(t, out.Failed, "notes_delete must not remove host-seeded content")
+
+	entry, err := w.Read("payloads/order.json")
+	require.NoError(t, err)
+	require.Equal(t, "real", entry.Content)
+}
+
+func TestWorkspaceQuotaConservationProperty(t *testing.T) {
+	f := func(seed int64) bool {
+		rng := rand.New(rand.NewSource(seed))
+		limits := Limits{MaxEntries: 6, MaxEntrySize: 32, MaxTotalSize: 96}
+		w := New(limits)
+		require.NoError(t, w.Seed("seed.txt", "immutable"))
+
+		for range 40 {
+			name := fmt.Sprintf("f%d.txt", rng.Intn(8))
+			if rng.Intn(6) == 0 {
+				name = "seed.txt"
+			}
+			switch rng.Intn(3) {
+			case 0:
+				_ = w.Write(name, strings.Repeat("a", rng.Intn(40)))
+			case 1:
+				_ = w.Remove(name)
+			case 2:
+				_, _ = w.Read(name)
+			}
+			entries, total := w.Usage()
+			if entries > limits.MaxEntries || total > limits.MaxTotalSize || total < 0 {
+				return false
+			}
+			list := w.List()
+			if len(list) != entries {
+				return false
+			}
+			sum := 0
+			for _, meta := range list {
+				e, err := w.Read(meta.Path)
+				if err != nil {
+					return false
+				}
+				sum += len(e.Content)
+			}
+			if sum != total {
+				return false
+			}
+			seeded, err := w.Read("seed.txt")
+			if err != nil || seeded.Content != "immutable" || seeded.Origin != FromHost {
+				return false
+			}
+		}
+		return true
+	}
+	require.NoError(t, quick.Check(f, &quick.Config{MaxCount: 200}))
+}
+
+func FuzzClean(f *testing.F) {
+	f.Add("notes/draft.js")
+	f.Add("../etc/passwd")
+	f.Add("/abs/path")
+	f.Add("a\\b\\..\\c")
+	f.Fuzz(func(t *testing.T, p string) {
+		cleaned, err := Clean(p)
+		if err != nil {
+			return
+		}
+		if cleaned == "" || strings.HasPrefix(cleaned, "/") || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			t.Fatalf("Clean(%q) returned invalid key %q", p, cleaned)
+		}
+		if !utf8.ValidString(cleaned) && utf8.ValidString(p) {
+			t.Fatalf("Clean(%q) produced invalid UTF-8 %q", p, cleaned)
+		}
+		again, err := Clean(cleaned)
+		if err != nil || again != cleaned {
+			t.Fatalf("Clean is not idempotent: %q -> %q -> %q (%v)", p, cleaned, again, err)
+		}
+	})
 }

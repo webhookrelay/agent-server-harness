@@ -30,8 +30,10 @@
 package sessionstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -310,7 +312,7 @@ func (s *Store) saveTurn(ctx context.Context, id string, history []llm.Message,
 		var rec SessionRecord
 		err := tx.Where("id = ?", id).First(&rec).Error
 		switch {
-		case err == gorm.ErrRecordNotFound:
+		case errors.Is(err, gorm.ErrRecordNotFound):
 			rec = SessionRecord{ID: id}
 		case err != nil:
 			return err
@@ -427,6 +429,9 @@ func (a *admissions) Admit(ctx context.Context, prompt harness.Prompt) (harness.
 		}
 		if existing.Text != prompt.Text {
 			return fmt.Errorf("sessionstore: prompt id %q was already admitted with different text", prompt.ID)
+		}
+		if !bytes.Equal(existing.Attachments, row.Attachments) {
+			return fmt.Errorf("sessionstore: prompt id %q was already admitted with different attachments", prompt.ID)
 		}
 		receipt = harness.AdmissionReceipt{
 			ID: prompt.ID, State: harness.AdmissionState(existing.State), New: created.RowsAffected == 1,
@@ -744,7 +749,8 @@ func (r *Recorder) Hook() func([]llm.Message, harness.StopCause, harness.UsageTo
 }
 
 // Guard records every tool call against the session. Compose it like any
-// guard; it never blocks a call on a storage failure.
+// guard; it never blocks a call on a storage failure. Uses a detached context
+// with its own timeout so cancelled or timed-out tool calls are still recorded.
 func (s *Store) Guard(id string) harness.Guard {
 	return harness.Record(func(ctx context.Context, t harness.Trace) {
 		row := ToolCallRecord{
@@ -756,7 +762,9 @@ func (s *Store) Guard(id string) harness.Guard {
 		if t.Missing.Access == 0 {
 			row.Missing = ""
 		}
-		if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.db.WithContext(writeCtx).Create(&row).Error; err != nil {
 			s.Log.Error("sessionstore: recording tool call", "session", id, "err", err)
 		}
 	})
@@ -807,7 +815,7 @@ func (s *Store) Inferences(ctx context.Context, id string, limit int) ([]Inferen
 func (s *Store) Transcript(ctx context.Context, id string, callLimit int) (sessionreview.Transcript, bool, error) {
 	var rec SessionRecord
 	err := s.db.WithContext(ctx).Where("id = ?", id).First(&rec).Error
-	if err == gorm.ErrRecordNotFound {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return sessionreview.Transcript{}, false, nil
 	}
 	if err != nil {

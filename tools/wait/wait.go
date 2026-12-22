@@ -54,10 +54,14 @@ func (o Options) withDefaults() Options {
 // Tools returns the wait tool group.
 func Tools(opts Options) []harness.Tool {
 	o := opts.withDefaults()
+	maxSecs := int(o.Max / time.Second)
+	if maxSecs < 1 && o.Max > 0 {
+		maxSecs = 1
+	}
 	return []harness.Tool{{
 		Name: "wait",
 		Purpose: fmt.Sprintf("Pause for a number of seconds (at most %d) before checking something again — a delivery still in flight, a resource that is being created, a destination that answers late. "+
-			"Say why you are waiting. Prefer a tool that waits for the specific thing when one exists; use this when there is none.", int(o.Max.Seconds())),
+			"Say why you are waiting. Prefer a tool that waits for the specific thing when one exists; use this when there is none.", maxSecs),
 		Params: harness.Object(
 			harness.Number("seconds", "How long to wait, in whole seconds.").Required(),
 			harness.Text("reason", "What you are waiting for, in a few words."),
@@ -74,10 +78,14 @@ func Tools(opts Options) []harness.Tool {
 			if a.Seconds <= 0 {
 				return harness.Problem("seconds must be positive"), nil
 			}
-			d := time.Duration(a.Seconds) * time.Second
+			// Cap before multiplying by time.Second so an extreme integer
+			// cannot overflow time.Duration negative and bypass o.Max.
+			var d time.Duration
 			capped := false
-			if d > o.Max {
+			if int64(a.Seconds) > int64(o.Max/time.Second) || time.Duration(a.Seconds)*time.Second > o.Max {
 				d, capped = o.Max, true
+			} else {
+				d = time.Duration(a.Seconds) * time.Second
 			}
 			started := o.Now()
 			if err := o.Sleep(ctx, d); err != nil {
